@@ -51,11 +51,37 @@ impl DaytonaFs {
 /// An entry's path below the listed directory `root`, taken from the full
 /// path the toolbox gives each entry. Its `name` is only the last component,
 /// which would name an entry below the first level as a child of `root`.
+/// The toolbox joins those paths with Go's `filepath.Join`, which cleans
+/// them, so `root` is cleaned the same way before it is compared.
 fn path_below<'p>(root: &str, full_path: &'p str) -> Option<&'p str> {
     full_path
-        .strip_prefix(root.trim_end_matches('/'))
+        .strip_prefix(clean_path(root).trim_end_matches('/'))
         .and_then(|below| below.strip_prefix('/'))
         .filter(|below| !below.is_empty())
+}
+
+/// `path` without `.` segments, repeated or trailing slashes, or `..`
+/// segments that a preceding segment cancels, as Go's `filepath.Clean`
+/// gives it.
+fn clean_path(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." if segments.last().is_some_and(|last| *last != "..") => {
+                segments.pop();
+            }
+            // Above the root is the root; above a relative start is kept.
+            ".." if path.starts_with('/') => {}
+            segment => segments.push(segment),
+        }
+    }
+    let joined = segments.join("/");
+    if path.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    }
 }
 
 fn parse_mode(mode: &str) -> Option<u32> {
@@ -396,6 +422,12 @@ mod tests {
         // A caller's trailing slash and the filesystem root are still prefixes.
         assert_eq!(path_below("/work/dir/", "/work/dir/sub/a"), Some("sub/a"));
         assert_eq!(path_below("/", "/etc/hosts"), Some("etc/hosts"));
+        // The toolbox cleans the paths it returns, so a root written with
+        // `.`, `..` or a doubled slash still matches them.
+        assert_eq!(path_below("/work/.", "/work/a.txt"), Some("a.txt"));
+        assert_eq!(path_below("/work//dir", "/work/dir/a"), Some("a"));
+        assert_eq!(path_below("/work/x/../dir", "/work/dir/a"), Some("a"));
+        assert_eq!(path_below("/..", "/etc/hosts"), Some("etc/hosts"));
         // A path outside the directory, or a sibling that only shares a
         // prefix, has no path below it.
         assert_eq!(path_below("/work/dir", "/elsewhere/a"), None);
