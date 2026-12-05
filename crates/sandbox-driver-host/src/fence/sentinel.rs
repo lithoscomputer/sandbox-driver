@@ -4,6 +4,10 @@
 //! work. Its in-group watcher ends active work when the owning provider dies
 //! or a fence appears. After the workload exits, the idle sentinel watches
 //! the same conditions, so descendants cannot outlive the provider either.
+//! Once its group holds no other process, the sentinel exits: the owner does
+//! not reap it before stop, so its zombie still pins the id, and an empty
+//! group gains no members. An idle sentinel that kept polling cost a process
+//! spawn per second each, and a long sandbox can hold hundreds of them.
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -66,10 +70,12 @@ watch=$!
 wait "$w"
 s=$?
 kill -9 "$watch" 2>/dev/null
+wait "$watch"
 echo "$s" > "$sf.tmp" && /bin/mv "$sf.tmp" "$sf"
 while :; do
   if [ -e "$fence" ]; then kill -KILL -- "-$$" 2>/dev/null || kill -KILL "-$$"; fi
   kill -0 "$owner" 2>/dev/null || kill -KILL -- "-$$" 2>/dev/null || kill -KILL "-$$"
+  if [ -x /usr/bin/pgrep ] && [ "$(/usr/bin/pgrep -g "$$")" = "$$" ]; then exit "$s"; fi
   /bin/sleep 1
 done
 "#;
@@ -668,6 +674,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_idle_sentinel_exits_but_still_pins_its_group_until_stop() {
+        let provider = HostProvider::new();
+        let sandbox = provider
+            .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
+            .await
+            .unwrap();
+        let result = sandbox
+            .exec()
+            .run(&ExecSpec::bash("echo $PPID"))
+            .await
+            .unwrap();
+        let pgid = result.stdout_lossy().trim().parse().unwrap();
+        // The sandbox is still running, so only the sentinel itself ends.
+        wait_for_group_exit(pgid).await;
+        assert!(
+            nix::sys::signal::kill(Pid::from_raw(pgid), None).is_ok(),
+            "the unreaped sentinel still holds the group id"
+        );
+        let id = sandbox.id().clone();
+        let workspace = sandbox.working_directory().to_owned();
+        provider.delete(&id, None).await.unwrap();
+        fs::remove_dir_all(workspace).await.ok();
+    }
+
+    #[tokio::test]
     async fn only_durable_providers_keep_groups_after_the_last_handle_drops() {
         for durable in [false, true] {
             let root = env::temp_dir().join(registry::fresh_id());
@@ -682,9 +713,12 @@ mod tests {
                 .unwrap();
             let id = sandbox.id().clone();
             let workspace = sandbox.working_directory().to_owned();
+            // The background child keeps the group, and so its sentinel, live.
             let result = sandbox
                 .exec()
-                .run(&ExecSpec::bash("echo $PPID"))
+                .run(&ExecSpec::bash(
+                    "echo $PPID; /bin/sleep 30 >/dev/null 2>&1 &",
+                ))
                 .await
                 .unwrap();
             let pgid = result.stdout_lossy().trim().parse().unwrap();
