@@ -108,7 +108,8 @@ pub(crate) fn effective_env(base_env: &BTreeMap<String, String>) -> BTreeMap<Str
 /// pinned until stop, including after the workload exits.
 /// Standalone executors release their groups on drop after any spawned stdio
 /// process ends. Process-record removal is best effort while Tokio is
-/// available.
+/// available. The embedding process must leave child reaping to the
+/// provider; [`crate::HostProvider`] states the requirement.
 pub struct HostExec {
     groups:                     Arc<ProcessGroups>,
     working_dir:                PathBuf,

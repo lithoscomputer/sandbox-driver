@@ -10,16 +10,20 @@
 //! spawn per second each, and a long sandbox can hold hundreds of them.
 //! The owner holds each sentinel as a `std` child: a Tokio child keeps a
 //! pidfd open on Linux until it is reaped, so hundreds of held sentinels
-//! would exhaust a 1,024 open-file limit. The pin holds only while this
-//! process alone reaps its children, so spawning refuses to run when SIGCHLD
-//! is ignored or set to `SA_NOCLDWAIT`: either lets the kernel reap a
-//! sentinel and recycle an id the owner would still signal.
+//! would exhaust a 1,024 open-file limit. One reaper thread, started before
+//! the first sentinel, reaps sentinels whose owner dropped them. The pin
+//! holds only while this process alone reaps its children, so spawning
+//! refuses to run when SIGCHLD is ignored or set to `SA_NOCLDWAIT`: either
+//! lets the kernel reap a sentinel and recycle an id the owner would still
+//! signal. A disposition changed after spawn, or a `waitpid(-1)` elsewhere in
+//! the process, breaks the pin too; [`crate::HostProvider`] documents that
+//! requirement.
 
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, ExitStatus};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use std::{fs as sync_fs, io, mem, ptr, slice, thread};
 
@@ -52,50 +56,68 @@ use crate::registry::fresh_id;
 
 const ORPHAN_POLL: Duration = Duration::from_millis(250);
 
-/// Sentinels whose owner dropped them unreaped, and whether a reaper thread
-/// is polling them.
+/// Sentinels whose owner dropped them unreaped, and whether the reaper
+/// thread has started.
 struct Orphans {
     children: Vec<Child>,
-    reaping:  bool,
+    reaper:   bool,
 }
 
 static ORPHANS: Mutex<Orphans> = Mutex::new(Orphans {
     children: Vec::new(),
-    reaping:  false,
+    reaper:   false,
 });
+/// Wakes the parked reaper when sentinels arrive.
+static ORPHANED: Condvar = Condvar::new();
 
-/// Hands sentinels to the reaper thread, starting it if none runs. Nothing
-/// else waits on a `std` child, and a durable owner's sentinels keep running,
-/// so the thread reaps each one whenever it exits, independent of any
-/// runtime. If the thread cannot start, the next handoff retries.
+/// Starts the process's one reaper thread unless it runs already. Spawn calls
+/// this before it creates a sentinel, so every sentinel a drop hands over has
+/// a reaper, and a process too short of threads to start one gets an error
+/// before it holds a sentinel the reaper would have to collect.
+fn start_reaper() -> io::Result<()> {
+    let mut orphans = ORPHANS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !orphans.reaper {
+        thread::Builder::new()
+            .name("sandbox-driver-reaper".to_owned())
+            .spawn(reap_orphans)?;
+        orphans.reaper = true;
+    }
+    Ok(())
+}
+
+/// Hands sentinels to the reaper thread. Nothing else waits on a `std` child,
+/// and a durable owner's sentinels keep running, so the thread reaps each one
+/// whenever it exits, independent of any runtime.
 fn orphan(children: Vec<Child>) {
     if children.is_empty() {
         return;
     }
-    let mut orphans = ORPHANS.lock().unwrap_or_else(PoisonError::into_inner);
-    orphans.children.extend(children);
-    if !orphans.reaping {
-        orphans.reaping = thread::Builder::new()
-            .name("sandbox-driver-reaper".to_owned())
-            .spawn(reap_orphans)
-            .is_ok();
-    }
+    ORPHANS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .children
+        .extend(children);
+    ORPHANED.notify_one();
 }
 
-/// Reaps orphaned sentinels as they exit, and ends once none remain.
+/// Reaps orphaned sentinels as they exit, polling while any remain and
+/// parking while none do. It runs for the rest of the process.
 fn reap_orphans() {
+    let mut orphans = ORPHANS.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
-        {
-            let mut orphans = ORPHANS.lock().unwrap_or_else(PoisonError::into_inner);
-            orphans
-                .children
-                .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-            if orphans.children.is_empty() {
-                orphans.reaping = false;
-                return;
-            }
-        }
-        thread::sleep(ORPHAN_POLL);
+        orphans
+            .children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        orphans = if orphans.children.is_empty() {
+            ORPHANED
+                .wait(orphans)
+                .unwrap_or_else(PoisonError::into_inner)
+        } else {
+            ORPHANED
+                .wait_timeout(orphans, ORPHAN_POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+        };
     }
 }
 
@@ -407,6 +429,7 @@ impl ProcessGroups {
             )
             .into());
         }
+        start_reaper().map_err(|e| Error::io("starting the host sentinel reaper", e))?;
         let mut child = {
             #[cfg(target_os = "macos")]
             let _spawn = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -851,18 +874,23 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_sentinels_are_reaped_without_further_host_work() {
-        let exec = HostExec::new(env::temp_dir(), BTreeMap::new(), false);
-        let result = exec.run(&ExecSpec::bash("echo $PPID")).await.unwrap();
-        let pid = Pid::from_raw(result.stdout_lossy().trim().parse().unwrap());
-        drop(exec);
-        time::timeout(Duration::from_secs(3), async {
-            // A zombie still answers signal 0; only a reaped pid is ESRCH.
-            while kill(pid, None) != Err(Errno::ESRCH) {
-                time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("the dropped sentinel is reaped");
+        // The second round runs after the reaper has gone idle, so a reaper
+        // that stopped instead of parking would leave its sentinel a zombie.
+        for _ in 0..2 {
+            let exec = HostExec::new(env::temp_dir(), BTreeMap::new(), false);
+            let result = exec.run(&ExecSpec::bash("echo $PPID")).await.unwrap();
+            let pid = Pid::from_raw(result.stdout_lossy().trim().parse().unwrap());
+            drop(exec);
+            time::timeout(Duration::from_secs(3), async {
+                // A zombie still answers signal 0; only a reaped pid is ESRCH.
+                while kill(pid, None) != Err(Errno::ESRCH) {
+                    time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the dropped sentinel is reaped");
+            time::sleep(ORPHAN_POLL * 2).await;
+        }
     }
 
     #[allow(unsafe_code, reason = "the test sets and restores SIGCHLD")]
