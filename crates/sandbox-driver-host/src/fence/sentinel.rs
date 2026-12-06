@@ -8,20 +8,27 @@
 //! not reap it before stop, so its zombie still pins the id, and an empty
 //! group gains no members. An idle sentinel that kept polling cost a process
 //! spawn per second each, and a long sandbox can hold hundreds of them.
+//! The owner holds each sentinel as a `std` child: a Tokio child keeps a
+//! pidfd open on Linux until it is reaped, so hundreds of held sentinels
+//! would exhaust a 1,024 open-file limit. The pin holds only while this
+//! process alone reaps its children, so spawning refuses to run when SIGCHLD
+//! is ignored or set to `SA_NOCLDWAIT`: either lets the kernel reap a
+//! sentinel and recycle an id the owner would still signal.
 
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, ExitStatus};
+use std::process::{self, Child, ExitStatus};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
-use std::{fs as sync_fs, io, mem, slice};
+use std::{fs as sync_fs, io, mem, ptr, slice, thread};
 
 use nix::errno::Errno;
+use nix::libc;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use sandbox_driver::legacy::{Error, ExecResult, ProviderError, Result, Termination};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::spawn_blocking;
@@ -42,6 +49,73 @@ const FENCED: &str = "fenced";
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::registry::fresh_id;
+
+const ORPHAN_POLL: Duration = Duration::from_millis(250);
+
+/// Sentinels whose owner dropped them unreaped, and whether a reaper thread
+/// is polling them.
+struct Orphans {
+    children: Vec<Child>,
+    reaping:  bool,
+}
+
+static ORPHANS: Mutex<Orphans> = Mutex::new(Orphans {
+    children: Vec::new(),
+    reaping:  false,
+});
+
+/// Hands sentinels to the reaper thread, starting it if none runs. Nothing
+/// else waits on a `std` child, and a durable owner's sentinels keep running,
+/// so the thread reaps each one whenever it exits, independent of any
+/// runtime. If the thread cannot start, the next handoff retries.
+fn orphan(children: Vec<Child>) {
+    if children.is_empty() {
+        return;
+    }
+    let mut orphans = ORPHANS.lock().unwrap_or_else(PoisonError::into_inner);
+    orphans.children.extend(children);
+    if !orphans.reaping {
+        orphans.reaping = thread::Builder::new()
+            .name("sandbox-driver-reaper".to_owned())
+            .spawn(reap_orphans)
+            .is_ok();
+    }
+}
+
+/// Reaps orphaned sentinels as they exit, and ends once none remain.
+fn reap_orphans() {
+    loop {
+        {
+            let mut orphans = ORPHANS.lock().unwrap_or_else(PoisonError::into_inner);
+            orphans
+                .children
+                .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+            if orphans.children.is_empty() {
+                orphans.reaping = false;
+                return;
+            }
+        }
+        thread::sleep(ORPHAN_POLL);
+    }
+}
+
+/// Whether the kernel reaps this process's children itself: SIGCHLD is
+/// ignored or carries `SA_NOCLDWAIT`.
+#[allow(
+    unsafe_code,
+    reason = "reading a signal disposition needs the sigaction C API"
+)]
+fn children_reaped_automatically() -> io::Result<bool> {
+    // SAFETY: `sigaction` with a null new action only reads the current
+    // disposition into `current`, a zeroed `sigaction` this frame owns for
+    // the whole call. All-zero bytes are a valid `sigaction`.
+    let mut current: libc::sigaction = unsafe { mem::zeroed() };
+    // SAFETY: as above; the null pointer installs nothing.
+    if unsafe { libc::sigaction(libc::SIGCHLD, ptr::null(), &raw mut current) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(current.sa_sigaction == libc::SIG_IGN || current.sa_flags & libc::SA_NOCLDWAIT != 0)
+}
 
 fn sentinel_shell() -> &'static str {
     static SHELL: OnceLock<&'static str> = OnceLock::new();
@@ -143,8 +217,8 @@ impl PinnedGroup {
         *self.pin.lock().unwrap_or_else(PoisonError::into_inner) = Pin::Held(child);
     }
 
-    /// Records that the sentinel is gone: reaped here, or dropped for
-    /// Tokio to reap.
+    /// Records that the sentinel is gone: reaped here, or handed to the
+    /// reaper thread.
     fn reaped(&self) {
         *self.pin.lock().unwrap_or_else(PoisonError::into_inner) = Pin::Reaped;
     }
@@ -324,29 +398,43 @@ impl ProcessGroups {
         let paths = generation.next_record_paths();
         let mut command = sentinel_command(&paths, program, args, env, configure);
         command.process_group(0);
-        command.kill_on_drop(false);
+        if children_reaped_automatically()
+            .map_err(|e| Error::io("reading the SIGCHLD disposition", e))?
+        {
+            return Err(ProviderError::new(
+                host_kind(),
+                "host commands need SIGCHLD to be neither ignored nor SA_NOCLDWAIT",
+            )
+            .into());
+        }
         let mut child = {
             #[cfg(target_os = "macos")]
             let _spawn = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-            command.spawn()
+            command.into_std().spawn()
         }
         .map_err(|e| Error::io("spawning host sentinel", e))?;
-        let pgid = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .expect("a new Unix child has a positive pid");
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let pgid = i32::try_from(child.id()).expect("a new Unix child has a positive pid");
+        let (stdin, stdout, stderr) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let group = Arc::new(PinnedGroup {
             pgid,
             pin: Mutex::new(Pin::Held(child)),
         });
         generation.groups.push(group.clone());
+        let pipe_error = |error| Error::io("registering host sentinel pipes", error);
         Ok(HostChild {
-            stdin,
-            stdout,
-            stderr,
+            stdin: stdin
+                .map(ChildStdin::from_std)
+                .transpose()
+                .map_err(pipe_error)?,
+            stdout: stdout
+                .map(ChildStdout::from_std)
+                .transpose()
+                .map_err(pipe_error)?,
+            stderr: stderr
+                .map(ChildStderr::from_std)
+                .transpose()
+                .map_err(pipe_error)?,
             group,
             _groups: self.clone(),
             status_file: paths.status,
@@ -396,11 +484,7 @@ async fn kill_and_reap_owned(
         let Some(mut child) = group.take_for_reap() else {
             continue;
         };
-        let outcome = match time::timeout_at(deadline, child.wait()).await {
-            Ok(result) => result.map_err(|error| Error::io("reaping host process group", error)),
-            Err(_) => Err(fence_leaked(leaked)),
-        };
-        if let Err(error) = outcome {
+        if let Err(error) = reap(&mut child, deadline, leaked).await {
             // The unreaped child still pins this id.
             group.restore(child);
             return Err(error);
@@ -408,6 +492,24 @@ async fn kill_and_reap_owned(
         group.reaped();
     }
     Ok(())
+}
+
+/// Polls a killed sentinel until it is reaped. A `std` wait would block, and
+/// the group's members are already gone, so the first poll usually reaps it.
+async fn reap(child: &mut Child, deadline: time::Instant, leaked: &[i32]) -> Result<()> {
+    loop {
+        if child
+            .try_wait()
+            .map_err(|error| Error::io("reaping host process group", error))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        if time::Instant::now() >= deadline {
+            return Err(fence_leaked(leaked));
+        }
+        time::sleep(POLL).await;
+    }
 }
 
 /// Observes, without signalling, until no member of any group in `pgids`
@@ -521,17 +623,22 @@ impl Drop for ProcessGroups {
     fn drop(&mut self) {
         // Explicit stop already reaped the children and removed generation
         // records. Dropping a drained or unused handle needs no cleanup task.
-        if !self.cleanup_on_drop {
-            return;
-        }
         let Some(generation) = &self.state.get_mut().generation else {
             return;
         };
+        let mut children = Vec::new();
         for group in &generation.groups {
-            // Signal only ids still pinned by our child handles. Tokio
-            // takes responsibility for reaping each dropped child.
-            let _ = group.signal(Signal::SIGKILL);
+            // Signal only ids still pinned by our child handles. A durable
+            // owner leaves its sentinels running for recovery.
+            if self.cleanup_on_drop {
+                let _ = group.signal(Signal::SIGKILL);
+            }
+            children.extend(group.take_for_reap());
             group.reaped();
+        }
+        orphan(children);
+        if !self.cleanup_on_drop {
+            return;
         }
         // Disposable process records have no recovery caller. Their removal
         // is best effort and must not block the thread dropping the owner.
@@ -642,6 +749,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::env;
 
+    use nix::sys::signal::kill;
     use sandbox_driver::legacy::{
         Exec, ExecSpec, SandboxProvider, SandboxSource, SandboxSpec, SpawnSpec,
     };
@@ -711,13 +819,66 @@ mod tests {
         // The sandbox is still running, so only the sentinel itself ends.
         wait_for_group_exit(pgid).await;
         assert!(
-            nix::sys::signal::kill(Pid::from_raw(pgid), None).is_ok(),
+            kill(Pid::from_raw(pgid), None).is_ok(),
             "the unreaped sentinel still holds the group id"
         );
         let id = sandbox.id().clone();
         let workspace = sandbox.working_directory().to_owned();
         provider.delete(&id, None).await.unwrap();
         fs::remove_dir_all(workspace).await.ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn held_sentinels_keep_no_file_descriptors_open() {
+        let open_files = || sync_fs::read_dir("/proc/self/fd").unwrap().count();
+        let provider = HostProvider::new();
+        let sandbox = provider
+            .create(&SandboxSpec::new(SandboxSource::HostDirectory), None)
+            .await
+            .unwrap();
+        let before = open_files();
+        for _ in 0..64 {
+            sandbox.exec().run(&ExecSpec::bash("true")).await.unwrap();
+        }
+        let grown = open_files().saturating_sub(before);
+        assert!(grown < 16, "64 held sentinels opened {grown} files");
+        let id = sandbox.id().clone();
+        let workspace = sandbox.working_directory().to_owned();
+        provider.delete(&id, None).await.unwrap();
+        fs::remove_dir_all(workspace).await.ok();
+    }
+
+    #[tokio::test]
+    async fn dropped_sentinels_are_reaped_without_further_host_work() {
+        let exec = HostExec::new(env::temp_dir(), BTreeMap::new(), false);
+        let result = exec.run(&ExecSpec::bash("echo $PPID")).await.unwrap();
+        let pid = Pid::from_raw(result.stdout_lossy().trim().parse().unwrap());
+        drop(exec);
+        time::timeout(Duration::from_secs(3), async {
+            // A zombie still answers signal 0; only a reaped pid is ESRCH.
+            while kill(pid, None) != Err(Errno::ESRCH) {
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the dropped sentinel is reaped");
+    }
+
+    #[allow(unsafe_code, reason = "the test sets and restores SIGCHLD")]
+    #[tokio::test]
+    async fn spawning_refuses_when_the_kernel_would_reap_sentinels() {
+        use nix::sys::signal::{SigHandler, signal};
+        let exec = HostExec::new(env::temp_dir(), BTreeMap::new(), false);
+        // SAFETY: nextest runs each test in its own process, and the previous
+        // disposition is restored before any other work.
+        let previous = unsafe { signal(Signal::SIGCHLD, SigHandler::SigIgn) }.unwrap();
+        let refused = exec.run(&ExecSpec::bash("true")).await;
+        // SAFETY: as above.
+        unsafe { signal(Signal::SIGCHLD, previous) }.unwrap();
+        let error = refused.expect_err("an ignored SIGCHLD refuses the spawn");
+        assert!(error.to_string().contains("SIGCHLD"), "{error}");
+        exec.run(&ExecSpec::bash("true")).await.unwrap();
     }
 
     #[tokio::test]
