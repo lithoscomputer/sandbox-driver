@@ -221,7 +221,7 @@ impl Captured { pub fn into_complete(self) -> Result<Captured, IncompleteOutput>
 
 A command that exits nonzero is a `Captured`, not an error; `success()` is true only for an exit with code zero. Output beyond the limit is still read, so the command never blocks, and is counted in `omitted_bytes`: the first half of the limit is kept from the start of the stream and the rest from its end, and `head_bytes` says how many of `bytes` came from the start. `is_complete()` is true only when the command exited on its own, nothing was omitted, and the provider reported no output loss; a command that was stopped, timed out, or lost is never complete. `into_complete()` turns that into an `IncompleteOutput` error that still holds the capture; call it before parsing output, so a short read is an error and not a wrong answer. `duration` is how long the caller waited for the command, measured by the library around the exec. `Captured`, `CapturedOutput`, and `IncompleteOutput` are `#[non_exhaustive]`: callers read their fields but do not build them, and a pattern that destructures one ends with `..`, so the library can add fields.
 
-The library's own helpers that run commands fail with `CommandError`, because a failed command is an outcome, not an `Error`, and `Error` carries no command output:
+Code that runs a command for a purpose, such as a client's `stat`, reports a failed command with `CommandError`, because a failed command is an outcome, not an `Error`, and `Error` carries no command output:
 
 ```rust
 pub enum CommandError {
@@ -304,7 +304,7 @@ provider = "lima"
 source = { image = "ubuntu-lts" }
 ```
 
-Per provider entry: `plugin` (the provider kind), `config` (whatever that provider's `config_schema` accepts, validated when the entry is first activated so a typo fails with the field named; the library never reads its contents), `secrets`, and for a plugin `path`, `sha256` or `dev`, `args`, `env`, `inherit_env`. A plugin entry must name an absolute `path` and either a `sha256` pin or `dev = true`; there is no search of `PATH` or of a plugin directory. A `sha256` pin together with `dev = true` is a decoding error, so a pin is never silently skipped. The two trust keys are flat because operators write them by hand; in Rust they decode to `PluginTrust`. The kinds `host`, `docker` and `daytona` are reserved for the built-in providers: an entry naming one of them with `path`, `sha256` or `dev` is `InvalidConfig`, and a reserved kind is never routed to the plugin loader, even when the application did not register that built-in. A third-party plugin picks another kind, such as `acme-daytona`.
+Per provider entry: `plugin` (the provider kind), `config` (whatever that provider's `config_schema` accepts, validated when the entry is first activated, so a bad value fails with its path, such as `config/host`, and an unknown key fails at `config`; the library never reads its contents), `secrets`, and for a plugin `path`, `sha256` or `dev`, `args`, `env`, `inherit_env`. A plugin entry must name an absolute `path` and either a `sha256` pin or `dev = true`; there is no search of `PATH` or of a plugin directory. A `sha256` pin together with `dev = true` is a decoding error, so a pin is never silently skipped. The two trust keys are flat because operators write them by hand; in Rust they decode to `PluginTrust`. The kinds `host`, `docker` and `daytona` are reserved for the built-in providers: an entry naming one of them with `path`, `sha256` or `dev` is `InvalidConfig`, and a reserved kind is never routed to the plugin loader, even when the application did not register that built-in. A third-party plugin picks another kind, such as `acme-daytona`.
 
 Credentials and conveniences take different paths:
 
@@ -500,7 +500,7 @@ Docker offers all three, with `shell_command` as its only endpoint. Daytona offe
 
 ## Plugins
 
-A plugin is an executable that serves one provider over protocol version 3. The library starts it, writes JSON-RPC requests to its stdin and reads responses from its stdout; stderr is captured as plugin logs. [The plugin protocol](protocol.md#16-protocol-version-3-providers-over-a-process-boundary) specifies the wire: framing, the data channels that carry exec and file bytes outside the control pipe, transport budgets, and the method list. The rest of that document describes protocol version 2, which is unsupported on `main` and being deleted.
+A plugin is an executable that serves one provider over protocol version 3. The library starts it, writes JSON-RPC requests to its stdin and reads responses from its stdout. The plugin inherits the application's stderr, so its logs go there. [The plugin protocol](protocol.md#16-protocol-version-3-providers-over-a-process-boundary) specifies the wire: framing, the data channels that carry exec and file bytes outside the control pipe, transport budgets, and the method list. The rest of that document describes protocol version 2, which is unsupported on `main` and being deleted.
 
 ### Using a plugin
 
@@ -526,7 +526,7 @@ The application registers the loader once, with `Registry::new().plugins(Arc::ne
 let sandbox = sandboxes.builder("lima-dev").await?.create().await?;
 ```
 
-On first use the catalog verifies the executable, checks the entry's `config` against the plugin's `config_schema` with the field named on failure, and resolves its `secrets`. If the plugin's own backend is down, `sandboxes.provider("lima")?.health().await` says so before any sandbox is attempted.
+On first use the catalog verifies the executable, checks the entry's `config` against the plugin's `config_schema`, and resolves its `secrets`. If the plugin's own backend is down, `sandboxes.provider("lima")?.health().await` says so before any sandbox is attempted.
 
 In Fabro the two levels live where they already do: the provider entry in server settings, the environment in the environments UI, where the form shows the plugin's config fields from its schema.
 

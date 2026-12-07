@@ -123,7 +123,8 @@ from the ambient environment.
 The descriptor reports the namespace `docker:<engine ID>` (stable across daemon
 restarts, different per daemon), `durability: machine`, `access: shared`, image
 sources, cpu and memory, the `allow_all` and `block` network modes, every
-`container` field, services, one-shot containers, and the shell-command
+`container` field except `platform` (set it in `provider_config.platform`),
+services, one-shot containers, and the shell-command
 endpoint. No timers are enforced, so any timer request is `Unsupported`, as are
 disk, GPUs, other sources and allow-list networks. `start` on a container the
 daemon paused out of band unpauses it, so its processes carry on.
