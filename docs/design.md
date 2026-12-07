@@ -13,7 +13,7 @@
 > 2, the Host, Docker and Daytona provider executables, and the
 > `sandbox-driver-docker-config` and `sandbox-driver-daytona-config` crates.
 > If you need them, pin tag
-> [`v2`](https://github.com/lithoscomputer/sandbox-driver/tree/v2).
+> [`v2.1`](https://github.com/lithoscomputer/sandbox-driver/tree/v2.1).
 
 One interface to any sandbox. Clients name an environment; providers own the sandboxes; the library owns everything in between.
 

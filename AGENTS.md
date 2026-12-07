@@ -16,7 +16,7 @@ Still in the tree, unsupported on `main`, and being removed: the old provider
 API in the hidden `sandbox_driver::legacy` module (and the old suites and
 doubles beside it), protocol version 2, the Host, Docker, and Daytona provider
 executables, and the two `*-config` crates. Do not build new work on them; tag
-`v2` is the archive.
+`v2.1` is the archive.
 
 Authoritative documents:
 
@@ -42,7 +42,7 @@ the protocol 3 test plugins.
 
 `main` supports only the new API and protocol version 3. The old API
 (`sandbox_driver::legacy`) and protocol version 2 are unsupported on `main`
-and are being deleted; anyone who needs them pins tag `v2`. Do not preserve
+and are being deleted; anyone who needs them pins tag `v2.1`. Do not preserve
 version 2 behavior or keep two versions of a protocol or interface alive.
 Delete old code as you replace it instead of carrying it over.
 
