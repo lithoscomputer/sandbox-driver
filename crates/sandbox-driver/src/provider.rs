@@ -219,7 +219,9 @@ pub trait Files: Send + Sync {
     /// Lists what is under the directory `path`, never the directory itself.
     /// Depth zero returns its immediate children, and each increment adds
     /// one more level. `path` addresses the workload, and each entry's path
-    /// is relative to it.
+    /// is relative to it. A symbolic link is listed as a link and never
+    /// descended into. The order of entries is unspecified, so sort them if
+    /// you need one.
     async fn list(&self, path: &str, depth: u32) -> Result<Vec<FileEntry>, Error>;
 }
 
