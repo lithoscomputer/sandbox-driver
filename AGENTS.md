@@ -12,11 +12,11 @@ Third-party providers are plugins, executables that the plugin loader in
 `sandbox-driver-protocol` launches and supervises over protocol version 3.
 Clients see the same `Sandbox` trait either way.
 
-Still in the tree but being removed: the old provider API in the hidden
-`sandbox_driver::legacy` module (and the old suites and doubles beside it),
-protocol version 2, the Host, Docker, and Daytona provider executables, and
-the two `*-config` crates. Do not build new work on them; tag `v2` is the
-archive.
+Still in the tree, unsupported on `main`, and being removed: the old provider
+API in the hidden `sandbox_driver::legacy` module (and the old suites and
+doubles beside it), protocol version 2, the Host, Docker, and Daytona provider
+executables, and the two `*-config` crates. Do not build new work on them; tag
+`v2` is the archive.
 
 Authoritative documents:
 
@@ -25,7 +25,7 @@ Authoritative documents:
   `Provider` interface, and writing a plugin.
 - `docs/protocol.md` — the plugin wire protocol, written for implementers
   in any language. Section 16 is version 3; the rest describes version 2,
-  which is being removed. The compatibility tests in
+  which is unsupported on `main` and being deleted. The compatibility tests in
   `crates/sandbox-driver-protocol` verify its encodings and tolerance
   rules behaviorally (era-JSON decoding, unknown-value handling) — not
   full-shape pins, which are change-detector tests and unwanted.
@@ -37,6 +37,14 @@ The workspace is `crates/sandbox-driver` (core traits and types) plus
 and the `sandbox-driver-{docker,daytona}-config` crates being removed.
 The CLI builds `lithos-sandbox`, and `sandbox-driver-fixture-plugins` builds
 the protocol 3 test plugins.
+
+## Migration to the new API
+
+`main` supports only the new API and protocol version 3. The old API
+(`sandbox_driver::legacy`) and protocol version 2 are unsupported on `main`
+and are being deleted; anyone who needs them pins tag `v2`. Do not preserve
+version 2 behavior or keep two versions of a protocol or interface alive.
+Delete old code as you replace it instead of carrying it over.
 
 ## Rust style
 

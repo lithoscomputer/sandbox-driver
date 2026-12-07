@@ -33,8 +33,9 @@ loads third-party plugins. See the
 [design](https://github.com/lithoscomputer/sandbox-driver/blob/main/docs/design.md).
 
 The old provider API, protocol version 2, and the Host, Docker, and Daytona
-provider executables are still in the tree but are being removed. If you need
-them, pin tag [`v2`](https://github.com/lithoscomputer/sandbox-driver/tree/v2).
+provider executables are still in the tree but are unsupported on `main` and
+being removed. If you need them, pin tag
+[`v2`](https://github.com/lithoscomputer/sandbox-driver/tree/v2).
 
 Part of [Lithos](#part-of-lithos), a family of Rust building blocks for AI tools.
 

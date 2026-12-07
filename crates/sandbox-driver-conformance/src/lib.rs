@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use sandbox_driver::{
     AccessScope, Error, ExecControls, ExecSpec, FileRange, LabelFilter, MutationOutcome,
-    OutputSink, Sandbox, SandboxRef, SandboxState, Sandboxes, Termination,
+    OutputSink, Sandbox, SandboxRef, SandboxState, Sandboxes, Termination, run_bash,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
@@ -49,6 +49,7 @@ pub struct Conformance {
     peer:        Option<Sandboxes>,
     environment: String,
     commands:    Commands,
+    bash:        bool,
     pub timeout: Duration,
 }
 
@@ -57,6 +58,7 @@ enum Scenario<'a> {
     Identity,
     Files,
     Exec,
+    Bash,
     /// Stops the sandbox through a handle attached from this catalog.
     Fence(&'a Sandboxes),
 }
@@ -74,6 +76,7 @@ impl Conformance {
             peer: None,
             environment: environment.into(),
             commands,
+            bash: false,
             timeout: Duration::from_secs(30),
         }
     }
@@ -82,6 +85,16 @@ impl Conformance {
     #[must_use]
     pub fn with_peer(mut self, peer: Sandboxes) -> Self {
         self.peer = Some(peer);
+        self
+    }
+
+    /// Declares that the environment's workload provides Bash, which adds a
+    /// check that the provider carries a Bash spec's argv intact, keeps
+    /// stdout and stderr apart, and reports the script's exit code. The exec
+    /// contract itself assumes no shell, so the check is opt-in.
+    #[must_use]
+    pub fn with_bash(mut self) -> Self {
+        self.bash = true;
         self
     }
 
@@ -96,6 +109,9 @@ impl Conformance {
             ("streamed_exec", Scenario::Exec),
             ("cross_handle_stop_fence", Scenario::Fence(&self.catalog)),
         ];
+        if self.bash {
+            scenarios.push(("captured_bash", Scenario::Bash));
+        }
         if let Some(peer) = &self.peer {
             scenarios.push(("cross_instance_stop_fence", Scenario::Fence(peer)));
         }
@@ -116,6 +132,7 @@ impl Conformance {
                     Scenario::Identity => self.identity(sandbox).await,
                     Scenario::Files => Self::files(sandbox).await,
                     Scenario::Exec => self.exec(sandbox).await,
+                    Scenario::Bash => Self::bash(sandbox).await,
                     Scenario::Fence(catalog) => self.fence_with(sandbox, catalog).await,
                 }
             };
@@ -210,13 +227,39 @@ impl Conformance {
             read(sandbox, path, range).await? == payload[1..4],
             "file range ignored",
         )?;
-        let entries = sandbox.files().list("conformance/nested", 0).await?;
-        require(
-            entries.iter().any(|entry| {
-                entry.path.ends_with("binary.dat") && entry.size == payload.len() as u64
-            }),
-            "file missing from list",
-        )?;
+        // Depth counts levels below the listed directory, which is never an
+        // entry itself: zero is its children, and each increment adds a level.
+        sandbox
+            .files()
+            .put(
+                "conformance/nested/deep/inner.dat",
+                Box::pin(Cursor::new(b"abc".to_vec())),
+            )
+            .await?;
+        let nested = ("nested", sandbox_driver::FileKind::Directory, None);
+        let binary = (
+            "nested/binary.dat",
+            sandbox_driver::FileKind::File,
+            Some(payload.len() as u64),
+        );
+        let deep = ("nested/deep", sandbox_driver::FileKind::Directory, None);
+        let inner = (
+            "nested/deep/inner.dat",
+            sandbox_driver::FileKind::File,
+            Some(3),
+        );
+        for (depth, expected) in [
+            (0, vec![nested]),
+            (1, vec![nested, binary, deep]),
+            (2, vec![nested, binary, deep, inner]),
+        ] {
+            let entries = sandbox.files().list("conformance", depth).await?;
+            let listed = listing(&entries);
+            require(
+                listed == expected,
+                &format!("list at depth {depth} returned {listed:?}, expected {expected:?}"),
+            )?;
+        }
         sandbox.stop().await?;
         sandbox.start().await?;
         require(
@@ -254,6 +297,24 @@ impl Conformance {
         require(
             *output.lock().expect("probe output lock") == self.commands.probe_output,
             "probe output differed",
+        )
+    }
+    async fn bash(sandbox: &dyn Sandbox) -> CheckOutcome {
+        let script = "printf 'to stdout'; printf 'to stderr' >&2; exit 3";
+        let captured = run_bash(sandbox, script).await?;
+        require(
+            captured.outcome.termination == Termination::Exited
+                && captured.outcome.exit_code == Some(3),
+            "the script's exit status was not the command's",
+        )?;
+        require(captured.is_complete(), "bash output was lost")?;
+        require(
+            captured.stdout.bytes == b"to stdout",
+            "bash stdout differed",
+        )?;
+        require(
+            captured.stderr.bytes == b"to stderr",
+            "bash stderr differed",
         )
     }
     async fn fence_with(&self, sandbox: &dyn Sandbox, catalog: &Sandboxes) -> CheckOutcome {
@@ -326,6 +387,26 @@ async fn read(
         .await
         .map_err(|error| format!("reading {path} failed: {error}"))?;
     Ok(bytes)
+}
+/// Each entry under the suite's `conformance` directory as its path below
+/// that directory, its kind and, for a file, its size, in path order. A
+/// size is only defined for a file.
+fn listing(
+    entries: &[sandbox_driver::FileEntry],
+) -> Vec<(&str, sandbox_driver::FileKind, Option<u64>)> {
+    let mut listed: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let path = entry
+                .path
+                .rsplit_once("conformance/")
+                .map_or(entry.path.as_str(), |(_, below)| below);
+            let size = (entry.kind == sandbox_driver::FileKind::File).then_some(entry.size);
+            (path, entry.kind, size)
+        })
+        .collect();
+    listed.sort_unstable_by_key(|(path, ..)| *path);
+    listed
 }
 fn require(condition: bool, message: &str) -> CheckOutcome {
     if condition { Ok(()) } else { fail(message) }

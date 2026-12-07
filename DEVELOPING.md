@@ -105,5 +105,9 @@ The [design](https://github.com/lithoscomputer/sandbox-driver/blob/main/docs/des
 is the detailed specification of the API the README introduces. Change it in
 the same pull request as the code it describes. The
 [plugin protocol](https://github.com/lithoscomputer/sandbox-driver/blob/main/docs/protocol.md)
-specifies version 3 in section 16; its other sections describe version 2, which
-is being removed.
+specifies version 3 in section 16; its other sections describe version 2.
+
+`main` does not support the old provider API (`sandbox_driver::legacy`) or
+protocol version 2. They are being deleted as the migration goes, and nothing on
+`main` promises they keep working. Consumers that need them pin tag
+[`v2`](https://github.com/lithoscomputer/sandbox-driver/tree/v2).

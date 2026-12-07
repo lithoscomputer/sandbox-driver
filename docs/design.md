@@ -8,10 +8,11 @@
 > [README](https://github.com/lithoscomputer/sandbox-driver/blob/main/README.md)
 > introduces the API with runnable in-memory examples.
 >
-> Still in the tree but being removed: the old provider API in the hidden
-> `sandbox_driver::legacy` module, protocol version 2, the Host, Docker and
-> Daytona provider executables, and the `sandbox-driver-docker-config` and
-> `sandbox-driver-daytona-config` crates. If you need them, pin tag
+> Still in the tree, unsupported on `main`, and being removed: the old
+> provider API in the hidden `sandbox_driver::legacy` module, protocol version
+> 2, the Host, Docker and Daytona provider executables, and the
+> `sandbox-driver-docker-config` and `sandbox-driver-daytona-config` crates.
+> If you need them, pin tag
 > [`v2`](https://github.com/lithoscomputer/sandbox-driver/tree/v2).
 
 One interface to any sandbox. Clients name an environment; providers own the sandboxes; the library owns everything in between.
@@ -145,6 +146,8 @@ impl ProviderHandle {
     pub async fn describe(&self) -> Result<Descriptor, Error>;
     pub async fn validate_spec(&self, spec: &SandboxSpec) -> Result<(), Error>;
     pub async fn health(&self) -> Result<Health, Error>;
+    /// One entry's inventory, with the checks `find` runs per entry and no deadline.
+    pub async fn list(&self, filter: &LabelFilter) -> Result<Vec<SandboxSummary>, Error>;
 }
 
 /// What `find` returns: every match it could reach, and the providers it could not.
@@ -195,11 +198,54 @@ Rules every method obeys:
 
 ### Exec
 
-`ExecSpec` is argv (no shell), env, working directory, timeout, and `tty`. `ExecControls` is a streamed stdin, an output sink, two cancellation levels (`term` then `kill`) and a terminal resize receiver. `ExecOutcome` reports `termination` (`exited`, `timed_out`, `terminated`, `killed`, `lost`), `exit_code`, `signal`, and output-loss counts. No built-in provider supports `tty` yet; each refuses it with `Unsupported`. Dropping the future requests cancellation; it does not confirm that the command has stopped. The provider owns bounded cleanup after the drop. `lost` means the execution outcome is unknown, not that the command or sandbox is known to be gone. Only a confirmed termination outcome or a successful sandbox `stop` establishes that the affected execution has ended.
+`ExecSpec` is argv (no shell), env, working directory, timeout, and `tty`. `ExecControls` is a streamed stdin, an output sink, two cancellation levels (`term` then `kill`) and a terminal resize receiver. `ExecOutcome` reports `termination` (`exited`, `timed_out`, `terminated`, `killed`, `lost`), `exit_code`, `signal`, and `output_loss`: counts of output the provider's transport dropped, and `truncated` when the provider stopped reading a stream of a command that exited on its own. A stopped or timed-out command always leaves output unread, which its `termination` reports. No built-in provider supports `tty` yet; each refuses it with `Unsupported`. Dropping the future requests cancellation; it does not confirm that the command has stopped. The provider owns bounded cleanup after the drop. `lost` means the execution outcome is unknown, not that the command or sandbox is known to be gone. Only a confirmed termination outcome or a successful sandbox `stop` establishes that the affected execution has ended.
+
+Output reaches the sink as the command wrote it. A client that shows it to a person or a model cleans it with the library's `OutputSanitization` (`raw`, `strip_ansi` for terminal escape sequences, `strip_all` for those and stray control characters), over a whole buffer or chunk by chunk with an `OutputSanitizer` per stream. It is a function over bytes, not an `ExecSpec` field, so nothing about it crosses the wire.
+
+The library adds whole-command helpers over `exec`. They are functions, not a capability, so they work on every provider and plugin with no wire support:
+
+```rust
+/// Runs to completion and keeps up to 16 MiB of each stream.
+pub async fn run_captured(sandbox: &dyn Sandbox, spec: ExecSpec) -> Result<Captured, Error>;
+/// The same with the caller's controls (stdin, stop tokens, a sink that also sees every chunk) and limit.
+pub async fn run_captured_with(
+    sandbox: &dyn Sandbox, spec: ExecSpec, controls: ExecControls, limit: usize,
+) -> Result<Captured, Error>;
+/// `run_captured` of `ExecSpec::bash(script)`.
+pub async fn run_bash(sandbox: &dyn Sandbox, script: &str) -> Result<Captured, Error>;
+
+pub struct Captured { pub outcome: ExecOutcome, pub stdout: CapturedOutput, pub stderr: CapturedOutput, pub duration: Duration }
+pub struct CapturedOutput { pub bytes: Vec<u8>, pub omitted_bytes: u64, pub head_bytes: usize }
+impl Captured { pub fn into_complete(self) -> Result<Captured, IncompleteOutput>; }
+```
+
+A command that exits nonzero is a `Captured`, not an error; `success()` is true only for an exit with code zero. Output beyond the limit is still read, so the command never blocks, and is counted in `omitted_bytes`: the first half of the limit is kept from the start of the stream and the rest from its end, and `head_bytes` says how many of `bytes` came from the start. `is_complete()` is true only when the command exited on its own, nothing was omitted, and the provider reported no output loss; a command that was stopped, timed out, or lost is never complete. `into_complete()` turns that into an `IncompleteOutput` error that still holds the capture; call it before parsing output, so a short read is an error and not a wrong answer. `duration` is how long the caller waited for the command, measured by the library around the exec. `Captured`, `CapturedOutput`, and `IncompleteOutput` are `#[non_exhaustive]`: callers read their fields but do not build them, and a pattern that destructures one ends with `..`, so the library can add fields.
+
+The library's own helpers that run commands fail with `CommandError`, because a failed command is an outcome, not an `Error`, and `Error` carries no command output:
+
+```rust
+pub enum CommandError {
+    Sandbox(Error),                         // the exec was refused or lost; the command may not have run
+    Failed(Box<CommandFailure>),            // the command ran and did not succeed
+    UnexpectedOutput(Box<CommandFailure>),  // it exited with zero, but its output was incomplete or unreadable
+}
+pub struct CommandFailure {
+    pub context: String, pub outcome: ExecOutcome,
+    pub stdout_tail: CapturedOutput, pub stderr_tail: CapturedOutput, pub duration: Duration,
+}
+```
+
+`CommandFailure::new(context, &captured)` builds one from any `Captured`, keeping the last 8 KiB of each stream; a tail's `omitted_bytes` counts everything the command wrote before it. `context` says what the command was for, such as `stat`, never the command itself. `Display` gives the context, how the command ended and a fixed hint for a failure its stderr identifies (no network, no git repository), and never includes output; `display_for_log()` adds the tails, which can carry credentials, so redact its result before it leaves the process.
+
+`ExecSpec::bash(script)` is the one place a shell is implied. It is `bash -c <script>` with a blank `BASH_ENV`, so the script runs in a non-login shell that sources no startup file. The workload must provide `bash` on its `PATH`; no other shell is tried.
+
+Host, Docker and Daytona keep `BASH_ENV` blank for that argv, and for the same one written by hand: when an argv's first two words are exactly `bash` and `-c`, the command runs with `BASH_ENV` set to the empty string, whatever `env` says, so no startup file runs ahead of the script. Any other spelling, such as `/bin/bash -c` or `bash script.sh`, keeps the value you set.
 
 ### Files and ports
 
-`Files` is `get(path, range)`, `put(path, bytes)` creating parents, and `list(path, depth)`. Paths address the workload; a relative path resolves against its working directory. Bytes move as owned streams, so a plugin transport keeps them off its control connection.
+`Files` is `get(path, range)`, `put(path, bytes)` creating parents, and `list(path, depth)`. Paths address the workload; a relative path resolves against its working directory. Bytes move as owned streams, so a plugin transport keeps them off its control connection. The library adds no other file operations: a client that needs `stat`, `remove`, `rename` or `mkdir` runs the command itself over `exec`, which works on every provider.
+
+`list(path, depth)` returns what is under the directory and never the directory itself: depth 0 is its immediate children, and each increment adds one more level. Each entry's `path` is its path below that directory, `/`-separated with no leading `/` or `./`: listing `src` reports `src/main.rs` as `main.rs`, whether `src` was given as a relative or an absolute path. A symbolic link is listed as a link and never descended into. The order of entries is unspecified, so sort them if you need one. `FileEntry.size` is the byte length of a file. For a directory, a link or anything else it is unspecified, so read it only when `kind` is `file`. A plugin's `files.list` over protocol 3 returns entries under the same rules.
 
 `Ports` is `expose(port, Expose { signed, ttl_ms }) -> Exposure { url, headers, expires_at_ms }` and `release(port)`. Some providers hold a real local forward until `release`.
 
@@ -357,7 +403,7 @@ Each of these facts comes from the provider's descriptor at runtime; the table s
 - `labels` and `env` are string maps. Labels round-trip exactly; env reaches every process in the sandbox. Env keys must be non-empty and contain no `=` or NUL, and values contain no NUL, because either would change the variable the workload receives.
 - `working_directory` and `user` are where commands run and as whom; the working directory actually used is returned on the sandbox handle.
 - `services` are named containers beside the workload, keyed by lowercase DNS label: an image, env, TCP ports, an optional registry credential name, and an optional readiness check. See below.
-- `container` is the typed subset of container options a job can ask for: `init`, `privileged`, `capabilities_add`, `capabilities_drop`, `dns`, `extra_hosts`, `shm_size_mb`. `None` is unspecified, while `Some(false)` is an explicit request. The descriptor's `capabilities.container_fields` lists exactly which a provider honours, independently of service support; the rest are `Unsupported`, including unsupported explicit false values.
+- `container` is the typed subset of container options a job can ask for: `init`, `privileged`, `capabilities_add`, `capabilities_drop`, `dns`, `extra_hosts`, `shm_size_mb`, and `platform`, the image platform to pull and run, such as `linux/amd64`. `None` is unspecified, while `Some(false)` is an explicit request. The descriptor's `capabilities.container_fields` lists exactly which a provider honours, independently of service support; the rest are `Unsupported`, including unsupported explicit false values. No built-in provider lists `platform` yet; Docker takes one in its `provider_config` instead.
 - `provider_config` belongs to the provider, for the few settings with no provider-neutral meaning. A provider describes it with a `spec_schema` and the library validates overrides against it; otherwise the provider validates it.
 
 `source` describes the workload the caller wants to execute, not a provider's VM runner or nested-Docker helper. Sandbox `exec`, `working_directory`, ambient `env`, and file operations address that workload and its workspace. There is no caller-selectable outer-runner execution target. A one-shot container uses its own requested image but shares the workload's workspace, network and service reachability. Any outer runner, nested Docker setup, helper image, snapshot cache or backend-specific job recipe is the provider's responsibility; Petri and Fabro supply the same portable workload spec regardless of provider.
@@ -392,6 +438,8 @@ There is no pause, resume, archive or recover. When the backend paused or archiv
 ## Host ownership and workspaces
 
 Host is `durability: process` and `access: owner_process`, with a namespace stable for the machine. Sandbox ids are bound to the provider instance that created them, so a restart cannot reuse another sandbox's identity. One live instance owns admissions, process groups and lifecycle state. A second instance, in this process or another, is not an observer or a shared registry and cannot gain access from a path or a ref: if the owner is alive it gets `Busy`, and if the owner is gone it gets `Unavailable`, never `NotFound`. Reattaching after the owner dies is not promised.
+
+On Linux and macOS each command runs under a sentinel in its own process group, and the provider keeps the sentinel unreaped until stop, so a signal meant for that group cannot reach a recycled id. That holds only while Host alone reaps its children. Sentinels can outlive the provider instance or command that started them, so from the first Host command until the process exits, an application that registers Host must not ignore SIGCHLD, set `SA_NOCLDWAIT`, or reap children it did not spawn, for example with `waitpid(-1)`. Spawning refuses to run under an auto-reaping disposition, but cannot see one set later.
 
 Each Host instance keeps its process-group fence state in a temporary directory it owns. `shutdown()` fences and destroys its sandboxes with bounded cleanup; process loss alone is not proof that children died. Separate server and worker processes cannot both attach to the same Host workload; an application that needs live access from another process routes operations to the owner. A run record can show history but is not a live sandbox handle.
 
@@ -452,7 +500,7 @@ Docker offers all three, with `shell_command` as its only endpoint. Daytona offe
 
 ## Plugins
 
-A plugin is an executable that serves one provider over protocol version 3. The library starts it, writes JSON-RPC requests to its stdin and reads responses from its stdout; stderr is captured as plugin logs. [The plugin protocol](protocol.md#16-protocol-version-3-providers-over-a-process-boundary) specifies the wire: framing, the data channels that carry exec and file bytes outside the control pipe, transport budgets, and the method list. The rest of that document describes protocol version 2, which is being removed.
+A plugin is an executable that serves one provider over protocol version 3. The library starts it, writes JSON-RPC requests to its stdin and reads responses from its stdout; stderr is captured as plugin logs. [The plugin protocol](protocol.md#16-protocol-version-3-providers-over-a-process-boundary) specifies the wire: framing, the data channels that carry exec and file bytes outside the control pipe, transport budgets, and the method list. The rest of that document describes protocol version 2, which is unsupported on `main` and being deleted.
 
 ### Using a plugin
 
@@ -509,7 +557,7 @@ Probing executes trusted code, not sandboxed code. The executable is hashed and 
 
 ## Conformance
 
-`sandbox_driver_conformance::Conformance` runs against a catalog, an environment and a set of provider-specific commands (a probe with its expected output, and a long-running command). It creates one sandbox per check and cleans it up afterwards, and reports each executed check: identity and inventory (including a label with awkward values that must round-trip), binary file ranges and preservation, streamed exec, and the stop fence across two handles. With `with_peer` and a second, separately activated catalog for the same entry, it also checks the fence across provider instances.
+`sandbox_driver_conformance::Conformance` runs against a catalog, an environment and a set of provider-specific commands (a probe with its expected output, and a long-running command). It creates one sandbox per check and cleans it up afterwards, and reports each executed check: identity and inventory (including a label with awkward values that must round-trip), binary file ranges and preservation, `list` at depths 0 to 2, streamed exec with no output loss, and the stop fence across two handles. With `with_bash`, for an environment whose workload provides Bash, it also checks that `run_bash` keeps stdout and stderr apart and reports the script's exit code. With `with_peer` and a second, separately activated catalog for the same entry, it also checks the fence across provider instances.
 
 The same suite runs against the fake in the routine tests, against Host in the routine tests, against Docker with `mise run test:docker`, against Daytona with `mise run test:live`, and against the fixture plugins over protocol 3. Passing it is not certification of everything above: workload targeting, services and one-shot containers, restart recovery for durable providers, failure injection and transport loss are checked by each provider crate's own integration tests.
 
