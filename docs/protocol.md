@@ -1146,16 +1146,23 @@ The child is reaped as soon as it exits, so a dead plugin never looks alive to
 its own workloads.
 
 **Handshake.** `initialize` carries `protocol_version: 3`, the data transport,
-the entry name, the entry's `config`, and the *names* of its secrets. Secret
-values never cross the control pipe: the plugin reads the named variables from
-its own environment. The plugin activates its factory inside `initialize`; a
+the entry name, the entry's `config`, and the *names* of its secrets. Entry
+secret values never cross the control pipe: the plugin reads the named
+variables from its own environment. Workload registry credentials do: the
+catalog resolves each service's `credential` name at admission and `create`
+sends the values in its `credentials` map, beside the spec and never in it, so
+they stay out of the persisted spec, and both sides redact them from logs. The plugin activates its factory inside `initialize`; a
 failure is the factory's error. `describe` must then return the discovered
 schemas.
 
 **Methods.** `describe`, `health`, `create`, `attach`, `list`, `destroy`,
 `status`, `start`, `stop`, `exec`, `exec.stop`, `exec.resize`, `files.get`,
 `files.put`, `files.list`, `ports.expose` and `ports.release`, carrying the
-provider interface's own types. `exec`, `files.get` and `files.put` are data-channel
+provider interface's own types. Each method's params and result are the JSON
+form of the structs in
+[`crates/sandbox-driver-protocol/src/v3/wire.rs`](https://github.com/lithoscomputer/sandbox-driver/blob/main/crates/sandbox-driver-protocol/src/v3/wire.rs)
+and the core types they carry; until this section spells them out, that file is
+the reference for a plugin written in another language. `exec`, `files.get` and `files.put` are data-channel
 operations: exec stdin and output, and file bytes, travel in frames, and a
 transfer that ends without its `Eof` fails rather than looking short.
 `exec.stop`, `exec.resize`, `stop`, `destroy`, `health` and `ports.release` are
@@ -1181,4 +1188,7 @@ paused sandbox back to running.
 served under non-reserved kinds. `sandbox-driver-test-host` serves the Host
 runtime under the kind `test-host`. Its tests drive it through the loader,
 including the shared conformance harness, plugin death and restart, and setup
-errors.
+errors. `sandbox-driver-test-docker` serves the Docker runtime under the kind
+`test-docker`. Its test, which needs a live Docker daemon, runs the shared
+conformance harness through the loader and checks that the plugin's descriptor
+matches the built-in one.
