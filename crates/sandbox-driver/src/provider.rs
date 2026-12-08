@@ -201,8 +201,13 @@ pub enum FileKind {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileEntry {
+    /// The entry's path below the directory that was listed: `/`-separated,
+    /// with no leading `/` or `./`. Listing `src` reports `src/main.rs` as
+    /// `main.rs`, whether `src` was given as a relative or an absolute path.
     pub path: String,
     pub kind: FileKind,
+    /// The byte length of a file. It is unspecified for every other kind, so
+    /// read it only when `kind` is [`FileKind::File`].
     pub size: u64,
 }
 
@@ -211,7 +216,12 @@ pub trait Files: Send + Sync {
     async fn get(&self, path: &str, range: Option<FileRange>) -> Result<ByteStream, Error>;
     /// Creates parents. Success confirms the complete stream was written.
     async fn put(&self, path: &str, bytes: ByteStream) -> Result<(), Error>;
-    /// Depth zero returns immediate children; paths address the workload.
+    /// Lists what is under the directory `path`, never the directory itself.
+    /// Depth zero returns its immediate children, and each increment adds
+    /// one more level. `path` addresses the workload, and each entry's path
+    /// is relative to it. A symbolic link is listed as a link and never
+    /// descended into. The order of entries is unspecified, so sort them if
+    /// you need one.
     async fn list(&self, path: &str, depth: u32) -> Result<Vec<FileEntry>, Error>;
 }
 
