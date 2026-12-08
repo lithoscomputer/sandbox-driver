@@ -310,7 +310,7 @@ Per provider entry: `plugin` (the provider kind), `config` (whatever that provid
 
 Credentials and conveniences take different paths:
 
-- **`secrets`** names the credentials the entry needs. The library resolves each name at entry activation through the explicitly supplied `SecretResolver` (Fabro uses its vault), and an unresolvable name is a `MissingSecret` error naming the entry. Values reach a built-in as `SecretValues` in its activation and a plugin child as explicit environment variables. A provider that accepts one of several credential forms says so in its `config_schema`; the library never guesses. Service `credential` names in a spec use the same resolver, at workload admission.
+- **`secrets`** names the credentials the entry needs. The library resolves each name at entry activation through the explicitly supplied `SecretResolver` (Fabro uses its vault), and an unresolvable name is a `MissingSecret` error naming the entry. Values reach a built-in as `SecretValues` in its activation and a plugin child as explicit environment variables. A provider that accepts one of several credential forms says so in its `config_schema`; the library never guesses. The workload's own `credential` name and each service's use the same resolver, at workload admission. A workload `credential` is refused as `Unsupported` unless the descriptor sets `capabilities.image_credentials`.
 - **`inherit_env`** carries conveniences only. Every plugin child starts from an empty environment. An omitted list selects `PATH`, `HOME`, `TMPDIR` and `USER`; an explicit list replaces those defaults, and `inherit_env = []` yields exactly explicit `env` and resolved secrets. Values are copied from the supplied snapshot and frozen for the life of the entry. An unset convenience name is simply not set, and a name the entry lists under `secrets` is never inherited, so a convenience cannot override a secret. A value in `env` wins over an inherited one; an `env` name that collides with a secret is a configuration error.
 - Built-ins take their configuration only from the entry's `config` and resolved secrets, never from the ambient environment, which is what makes one process safe to run entries for different owners. Host's commands do inherit the calling process's environment, with secrets filtered out.
 
@@ -404,6 +404,7 @@ Each of these facts comes from the provider's descriptor at runtime; the table s
 - `timers` are milliseconds. The descriptor's `capabilities.timers` lists each enforced timer; a request for an unlisted one is `Unsupported`.
 - `labels` and `env` are string maps. Labels round-trip exactly; env reaches every process in the sandbox. Env keys must be non-empty and contain no `=` or NUL, and values contain no NUL, because either would change the variable the workload receives.
 - `working_directory` and `user` are where commands run and as whom; the working directory actually used is returned on the sandbox handle.
+- `credential` names the secret that holds the registry credential for the workload's own image: a JSON object with `username`, `password` and an optional `server`. The library resolves the name at admission, and the value travels in `create`'s `credentials`, beside the spec and never in it, redacted from logs. A provider sets `capabilities.image_credentials` when it pulls the workload image with it; otherwise the library refuses the field as `Unsupported`.
 - `services` are named containers beside the workload, keyed by lowercase DNS label: an image, env, TCP ports, an optional registry credential name, and an optional readiness check. See below.
 - `container` is the typed subset of container options a job can ask for: `init`, `privileged`, `capabilities_add`, `capabilities_drop`, `dns`, `extra_hosts`, `shm_size_mb`, and `platform`, the image platform to pull and run, such as `linux/amd64`. `None` is unspecified, while `Some(false)` is an explicit request. The descriptor's `capabilities.container_fields` lists exactly which a provider honours, independently of service support; the rest are `Unsupported`, including unsupported explicit false values. No built-in provider lists `platform` yet; Docker takes one in its `provider_config` instead.
 - `provider_config` belongs to the provider, for the few settings with no provider-neutral meaning. A provider describes it with a `spec_schema` and the library validates overrides against it; otherwise the provider validates it.
@@ -480,7 +481,8 @@ A provider, built in or plugin, implements two traits from the crate root.
   "network": ["allow_all"],
   "ports": {"exposable": "any"},
   "capabilities": {"endpoints": [], "services": false, "containers": false,
-                   "container_fields": [], "timers": ["auto_stop"]}
+                   "container_fields": [], "image_credentials": false,
+                   "timers": ["auto_stop"]}
 }
 ```
 
@@ -540,7 +542,7 @@ What the library promises a plugin, and expects of it:
 
 - **The schema probe.** Run with `--describe-schema`, the plugin prints its `ProviderSchemas` as one JSON object on stdout and exits, without config, secrets or backend access.
 - **Supervision.** The plugin loader starts one child per activated entry, on that entry's first use, with exactly the frozen environment described under [Configuration](#configuration) plus the resolved secret values, and the entry's `args`. Each start is a generation. Handles keep the generation that issued them and fail with `Stale` once it ends; the next call starts a new generation, which must report the same schemas and namespace. Only the transport is restored: the call in flight when a child died reports an unknown outcome or `lost`, and is never sent again.
-- **The handshake.** `initialize` carries the protocol version, the data transport, the entry name, the entry's `config` (already validated) and the *names* of its secrets. Entry secret values never cross the control pipe; the plugin reads them from its environment. Workload registry credentials, resolved from service `credential` names at admission, are the exception: they travel in `create`'s `credentials`, beside the spec and never in it, and are redacted from logs. Do not depend on any other environment variable being set. `describe` must then return the discovered schemas.
+- **The handshake.** `initialize` carries the protocol version, the data transport, the entry name, the entry's `config` (already validated) and the *names* of its secrets. Entry secret values never cross the control pipe; the plugin reads them from its environment. Workload registry credentials, resolved from the workload's and each service's `credential` names at admission, are the exception: they travel in `create`'s `credentials`, beside the spec and never in it, and are redacted from logs. Do not depend on any other environment variable being set. `describe` must then return the discovered schemas.
 - **Bounded work.** `shutdown` ends supervised children with bounded cleanup, and a child exits on stdin EOF. Neither proves that remote workload execution has stopped.
 
 ### Plugin metadata discovery

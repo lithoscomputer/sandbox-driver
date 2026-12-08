@@ -1149,7 +1149,8 @@ its own workloads.
 the entry name, the entry's `config`, and the *names* of its secrets. Entry
 secret values never cross the control pipe: the plugin reads the named
 variables from its own environment. Workload registry credentials do: the
-catalog resolves each service's `credential` name at admission and `create`
+catalog resolves the workload's and each service's `credential` names at
+admission and `create`
 sends the values in its `credentials` map, beside the spec and never in it, so
 they stay out of the persisted spec, and both sides redact them from logs. The plugin activates its factory inside `initialize`; a
 failure is the factory's error. `describe` must then return the discovered
