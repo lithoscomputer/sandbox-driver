@@ -151,7 +151,7 @@ fn sentinel_shell() -> &'static str {
 }
 
 const SENTINEL_SCRIPT: &str = r#"
-sf="$1"; gf="$2"; fence="$3"; owner="$4"; startup_set="$5"; startup="$6"; shift 6
+sf="$1"; gf="$2"; fence="$3"; owner="$4"; startup_set="$5"; startup="$6"; pgrep_group="$7"; shift 7
 printf '%s\n' "$$" > "$gf.tmp" && /bin/mv "$gf.tmp" "$gf" || exit 125
 if [ -e "$fence" ]; then exit 0; fi
 exec 3<&0
@@ -173,7 +173,7 @@ echo "$s" > "$sf.tmp" && /bin/mv "$sf.tmp" "$sf"
 while :; do
   if [ -e "$fence" ]; then kill -KILL -- "-$$" 2>/dev/null || kill -KILL "-$$"; fi
   kill -0 "$owner" 2>/dev/null || kill -KILL -- "-$$" 2>/dev/null || kill -KILL "-$$"
-  if [ -x /usr/bin/pgrep ] && [ "$(/usr/bin/pgrep -g "$$")" = "$$" ]; then exit "$s"; fi
+  if [ -x /usr/bin/pgrep ] && [ "$(exec /usr/bin/pgrep "$pgrep_group" "$$")" = "$$" ]; then exit "$s"; fi
   /bin/sleep 1
 done
 "#;
@@ -361,6 +361,14 @@ fn sentinel_command(
     command.env_clear();
     command.envs(env.iter().filter(|(name, _)| *name != BASH_ENV_VAR));
     let startup = env.get(BASH_ENV_VAR);
+    // BSD pgrep excludes ancestors unless -a includes the sentinel. On
+    // Linux, -a instead prints command lines, and ancestors match by default.
+    // The script execs pgrep so its substitution shell is not another member.
+    let pgrep_group = if cfg!(target_os = "macos") {
+        "-ag"
+    } else {
+        "-g"
+    };
     command
         .arg("-c")
         .arg(SENTINEL_SCRIPT)
@@ -371,6 +379,7 @@ fn sentinel_command(
         .arg(process::id().to_string())
         .arg(if startup.is_some() { "1" } else { "0" })
         .arg(startup.map_or("", String::as_str))
+        .arg(pgrep_group)
         .arg(program)
         .args(args);
     command
@@ -791,7 +800,7 @@ mod tests {
             }
         })
         .await
-        .expect("the final temporary owner releases its sentinel");
+        .expect("the process group has no live members");
     }
 
     #[tokio::test]
@@ -848,6 +857,11 @@ mod tests {
         let id = sandbox.id().clone();
         let workspace = sandbox.working_directory().to_owned();
         provider.delete(&id, None).await.unwrap();
+        assert_eq!(
+            kill(Pid::from_raw(pgid), None),
+            Err(Errno::ESRCH),
+            "stop reaps the idle sentinel and releases its pinned id"
+        );
         fs::remove_dir_all(workspace).await.ok();
     }
 
