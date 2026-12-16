@@ -220,9 +220,10 @@ is `Unsupported`. Host rejects service and container workloads.
 - `create` and `start` succeed only once the workload accepts execution and all
   declared service checks pass. Start uses the admitted spec and checks services
   again. A failed create attempts bounded cleanup of everything it provisioned.
-- `stop` blocks new exec, service and one-shot admissions before draining. Success
-  confirms that all previously admitted workload execution, services and
-  one-shot containers have ended, preserving the workspace. The fence covers
+- `stop` blocks new service and one-shot admissions before draining. Success
+  confirms that all workload execution started before it returns (including an
+  exec that started during the drain), services and one-shot containers have
+  ended, preserving the workspace. The fence covers
   every handle and provider instance accessing that sandbox, not just one
   client's connection. Providers coordinate a common fence or enforce one
   mutating owner and return `Busy` for conflicts. Start returns `Busy` while the

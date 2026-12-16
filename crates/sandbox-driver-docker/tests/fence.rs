@@ -30,6 +30,16 @@ fn assert_busy<T>(result: sandbox_driver::Result<T>) {
     );
 }
 
+/// Docker refuses an exec in a container that is not running.
+#[track_caller]
+fn assert_not_running<T>(result: sandbox_driver::Result<T>) {
+    assert!(
+        matches!(&result, Err(Error::Provider(error)) if error.code.as_deref() == Some("409")),
+        "expected Docker to refuse the exec, got {:?}",
+        result.err()
+    );
+}
+
 async fn labeled(docker: &Docker, label: &str, id: &str) -> Vec<String> {
     docker
         .list_containers(Some(ListContainersOptions {
@@ -154,9 +164,19 @@ async fn verify_stop_fences_clients(
         let stopper = Arc::clone(&peer);
         let stopping = tokio::spawn(async move { stopper.stop().await });
         wait_for_label(&docker, "sh.sandbox-driver.fence", sandbox.id().as_str()).await;
+        // Execs take no claim: one started during the drain either ends
+        // with the container run or is refused once the run is over.
+        let draining_owner = Arc::clone(&sandbox);
+        let during_drain = tokio::spawn(async move {
+            draining_owner.exec().run(&ExecSpec::new("sleep").args(["600"])).await
+        });
         assert_busy(sandbox.start().await);
-        assert_busy(sandbox.exec().run(&ExecSpec::new("true")).await);
         stopping.await.expect("stop task")?;
+        match timeout(Duration::from_secs(10), during_drain).await.expect("drain ended the exec").expect("exec task") {
+            Ok(result) => assert!(!result.success(), "an exec outlived the stop: {result:?}"),
+            refused => assert_not_running(refused),
+        }
+        assert_not_running(sandbox.exec().run(&ExecSpec::new("true")).await);
         assert!(labeled(&docker, "sh.sandbox-driver.one-shot", sandbox.id().as_str()).await.is_empty());
         let _ = timeout(Duration::from_secs(10), command).await.expect("old exec ended").expect("exec task");
         let _ = timeout(Duration::from_secs(10), one_shot).await.expect("old one-shot ended").expect("one-shot task");
@@ -300,7 +320,6 @@ async fn a_visible_but_unready_creation_cannot_be_started_or_stopped_by_another_
         .expect("attach incomplete allocation");
     assert_busy(peer.start().await);
     assert_busy(peer.stop().await);
-    assert_busy(peer.exec().run(&ExecSpec::new("true")).await);
     let sandbox = creating
         .await
         .expect("create task")
