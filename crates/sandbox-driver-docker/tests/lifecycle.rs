@@ -567,7 +567,7 @@ async fn a_failed_fence_release_is_not_a_successful_stop() {
 }
 
 #[tokio::test]
-async fn unknown_exec_admission_retains_the_fence_without_replaying() {
+async fn an_unknown_exec_outcome_is_not_replayed_and_takes_no_claim() {
     let daemon = Daemon::new(|request| {
         if request.contains("/containers/main/exec") {
             (201, json!("not a create-exec response"))
@@ -577,15 +577,11 @@ async fn unknown_exec_admission_retains_the_fence_without_replaying() {
     })
     .await;
     let sandbox = daemon.attach_main().await;
-    let error = sandbox
+    sandbox
         .exec()
         .run(&legacy::ExecSpec::new("true"))
         .await
         .expect_err("unknown exec ID");
-    let Error::Provider(error) = error else {
-        panic!("provider error");
-    };
-    assert_eq!(error.code.as_deref(), Some("transport"));
     let requests = daemon.finish().await;
     assert_eq!(
         requests
@@ -594,11 +590,11 @@ async fn unknown_exec_admission_retains_the_fence_without_replaying() {
             .count(),
         1
     );
-    assert!(
-        !requests
-            .iter()
-            .any(|request| request.starts_with("DELETE "))
-    );
+    // The container run fences execs, so none takes or releases a claim.
+    assert!(!requests.iter().any(|request| {
+        request.contains("/containers/create?name=sandbox-driver-fence-")
+            || request.starts_with("DELETE ")
+    }));
 }
 
 #[tokio::test]

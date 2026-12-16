@@ -59,6 +59,7 @@ enum Scenario<'a> {
     Files,
     Exec,
     Bash,
+    DroppedExecStart,
     /// Stops the sandbox through a handle attached from this catalog.
     Fence(&'a Sandboxes),
 }
@@ -107,6 +108,7 @@ impl Conformance {
             ("identity_and_inventory", Scenario::Identity),
             ("binary_files", Scenario::Files),
             ("streamed_exec", Scenario::Exec),
+            ("dropped_exec_start", Scenario::DroppedExecStart),
             ("cross_handle_stop_fence", Scenario::Fence(&self.catalog)),
         ];
         if self.bash {
@@ -133,6 +135,7 @@ impl Conformance {
                     Scenario::Files => Self::files(sandbox).await,
                     Scenario::Exec => self.exec(sandbox).await,
                     Scenario::Bash => Self::bash(sandbox).await,
+                    Scenario::DroppedExecStart => self.dropped_exec_start(sandbox).await,
                     Scenario::Fence(catalog) => self.fence_with(sandbox, catalog).await,
                 }
             };
@@ -327,25 +330,31 @@ impl Conformance {
             "bash stderr differed",
         )
     }
-    async fn fence_with(&self, sandbox: &dyn Sandbox, catalog: &Sandboxes) -> CheckOutcome {
+    /// Dropping a caller at any point while its exec starts leaves nothing
+    /// that blocks later work: exec, stop and destroy still succeed, through
+    /// a separately activated catalog when there is one.
+    async fn dropped_exec_start(&self, sandbox: &dyn Sandbox) -> CheckOutcome {
+        // Starting an exec takes milliseconds or more, so 2ms steps drop a
+        // caller at every stage of the start.
+        for millis in (0..=100).step_by(2) {
+            let exec = sandbox.exec(self.commands.long_running.clone(), ExecControls::default());
+            let _ = time::timeout(Duration::from_millis(millis), exec).await;
+        }
         let reference = sandbox.reference();
-        let attached = match catalog.attach(&reference).await {
-            Ok(attached) => attached,
-            Err(error @ Error::Busy { .. }) => {
-                // An owner-process provider may refuse a second handle
-                // instead of joining the fence.
-                let access = catalog
-                    .provider(reference.provider.as_str())?
-                    .describe()
-                    .await?
-                    .access;
-                return if access == AccessScope::OwnerProcess {
-                    Ok(())
-                } else {
-                    Err(error.into())
-                };
-            }
-            Err(error) => return Err(error.into()),
+        let catalog = self.peer.as_ref().unwrap_or(&self.catalog);
+        let (catalog, fresh) = match attach_joining(catalog, &reference).await? {
+            Some(fresh) => (catalog, fresh),
+            None => (&self.catalog, self.catalog.attach(&reference).await?),
+        };
+        self.exec(sandbox).await?;
+        self.exec(fresh.as_ref()).await?;
+        fresh.stop().await?;
+        catalog.destroy(&reference).await?;
+        Ok(())
+    }
+    async fn fence_with(&self, sandbox: &dyn Sandbox, catalog: &Sandboxes) -> CheckOutcome {
+        let Some(attached) = attach_joining(catalog, &sandbox.reference()).await? else {
+            return Ok(());
         };
         let (ready, mut receiver) = mpsc::channel(1);
         let sink: OutputSink = Arc::new(move |_, _| {
@@ -381,6 +390,29 @@ impl Conformance {
             ),
             "stop did not confirm execution termination",
         )
+    }
+}
+/// Attaches through `catalog`, or `None` when an owner-process provider
+/// refuses a second handle instead of joining the fence.
+async fn attach_joining(
+    catalog: &Sandboxes,
+    reference: &SandboxRef,
+) -> Result<Option<Box<dyn Sandbox>>, Verdict> {
+    match catalog.attach(reference).await {
+        Ok(attached) => Ok(Some(attached)),
+        Err(error @ Error::Busy { .. }) => {
+            let access = catalog
+                .provider(reference.provider.as_str())?
+                .describe()
+                .await?
+                .access;
+            if access == AccessScope::OwnerProcess {
+                Ok(None)
+            } else {
+                Err(error.into())
+            }
+        }
+        Err(error) => Err(error.into()),
     }
 }
 async fn read(

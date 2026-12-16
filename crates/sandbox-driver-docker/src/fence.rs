@@ -232,8 +232,8 @@ async fn acquire(docker: &Docker, id: &str, operation: Operation) -> Result<Opti
     loop {
         match create_marker(docker, image, &name, id, sandbox_name, operation).await {
             Ok(Err(error)) if is_conflict(&error) => {
-                // Short concurrent admissions can queue, preserving concurrent
-                // exec callers. Lifecycle ownership is always a Busy refusal.
+                // Short concurrent one-shot admissions can queue, so concurrent
+                // one-shots wait. Lifecycle ownership is always a Busy refusal.
                 let queued = match discover(docker, id, &name).await {
                     Ok(marker) => {
                         label_of(&marker, OPERATION_LABEL) == Some(Operation::Admit.label())

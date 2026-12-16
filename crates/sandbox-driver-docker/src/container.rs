@@ -16,8 +16,7 @@ use sandbox_driver::legacy::{Error, ProviderError, ResourceKind, Result};
 use tokio::io::AsyncWrite;
 
 use crate::daemon::{docker_error, docker_kind, is_not_found};
-use crate::fence::{self, Operation};
-use crate::{one_shot, sidecars};
+use crate::{fence, one_shot, sidecars};
 
 /// A started exec instance with its attached streams.
 pub(crate) struct AttachedExec {
@@ -70,24 +69,14 @@ impl ContainerRef {
         inspect_container(&self.docker, &self.id).await
     }
 
-    /// Admits new work: creates an exec from `options` under the sandbox
-    /// fence and starts it attached to its streams. `what` names the exec
-    /// in errors: "stdio exec", say.
+    /// Creates an exec from `options` and starts it attached to its streams.
+    /// `what` names the exec in errors: "stdio exec", say.
+    ///
+    /// Execs take no sandbox fence: the container run fences them. The
+    /// daemon refuses an exec in a stopped or paused container, and stopping
+    /// the container ends every exec in it, so a stop that holds the fence
+    /// still ends whatever starts during its drain.
     pub(crate) async fn start_attached(
-        &self,
-        options: CreateExecOptions<String>,
-        what: &str,
-    ) -> Result<AttachedExec> {
-        fence::run(&self.docker, &self.id, Operation::Admit, async {
-            Ok(self.start_control(options, what).await?)
-        })
-        .await
-    }
-
-    /// Starts an exec that only signals work already admitted, such as a
-    /// stop request. It bypasses admission: it starts no new work, and a
-    /// held lifecycle claim must not keep a stop from reaching a command.
-    pub(crate) async fn start_control(
         &self,
         options: CreateExecOptions<String>,
         what: &str,
