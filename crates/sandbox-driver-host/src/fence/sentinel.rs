@@ -622,6 +622,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::env;
 
+    use nix::sys::signal::kill;
     use sandbox_driver::{Exec, ExecSpec, SandboxProvider, SandboxSource, SandboxSpec, SpawnSpec};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -689,7 +690,7 @@ mod tests {
         // The sandbox is still running, so only the sentinel itself ends.
         wait_for_group_exit(pgid).await;
         assert!(
-            nix::sys::signal::kill(Pid::from_raw(pgid), None).is_ok(),
+            kill(Pid::from_raw(pgid), None).is_ok(),
             "the unreaped sentinel still holds the group id"
         );
         let id = sandbox.id().clone();
