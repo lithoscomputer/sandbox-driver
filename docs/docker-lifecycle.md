@@ -1,7 +1,7 @@
 # Docker lifecycle coordination
 
-The Docker provider serializes resource creation, command admission, one-shot
-admission, and lifecycle mutations through a daemon-scoped claim. Independent
+The Docker provider serializes resource creation, one-shot admission, and
+lifecycle mutations through a daemon-scoped claim. Independent
 provider instances that connect to the same daemon use the same claim. This is
 the stop fence behind the `access: shared` that `DockerFactory`'s provider
 reports.
@@ -15,16 +15,19 @@ primary's `sh.sandbox-driver.fence-name` label records
 that claim name for subsequent clients. Older sandboxes without this label use
 the canonical container ID to identify their claim.
 
-Lifecycle and admission claims also record the primary's Docker name in
+Lifecycle and one-shot admission claims also record the primary's Docker name in
 `sh.sandbox-driver.fence-sandbox-name`. If the primary disappears before claim
 release, retries by name, full ID, or short ID still report `busy`. Discovery
 lists claims and matches their preserved identities; unrelated names remain
 absent. Claims created by older versions without the name label must be
 reconciled using their recorded identifier when the primary is already gone.
 
-An admitted exec releases its claim after Docker starts the attached execution;
-the command itself can then run concurrently with other commands. One-shots
-release admission after their container has started and carry the sandbox ID
+Execs take no claim, so any number can start concurrently. The container run
+fences them instead: the daemon refuses an exec in a stopped or paused
+container (HTTP 409, which surfaces as `Busy`), and stopping the primary ends
+every exec in it. An exec that starts while a stop holds the claim is killed by
+that stop, and no exec from before a stop runs after the next start. One-shots
+are separate containers, so they still take the claim: they release admission after their container has started and carry the sandbox ID
 for later discovery. Image preparation precedes one-shot admission. A prepared
 one-shot must still acquire the claim and observe a running sandbox before it
 can start.
@@ -32,13 +35,13 @@ can start.
 Stop holds the claim while removing one-shots, stopping the primary container,
 and stopping its services. It inspects the primary and services to confirm they
 are no longer running; missing or still-running state returns `fence_leaked`
-and retains the claim. Start, exec, one-shot admission and destroy cannot
-overtake that drain. A competing lifecycle claim is refused with `Busy`. Any
-operation waits up to five seconds behind a held admission claim, since admissions release quickly; a held
-lifecycle claim refuses it at once. Describe and inventory remain
-available while a claim is held, and so do the stop-request and PTY cleanup
-execs that end already-admitted commands: they start no new work, so a held
-claim must not keep a command from being stopped.
+and retains the claim. Start, one-shot admission and destroy cannot overtake
+that drain; every exec started before the drain finishes has ended when the
+stop returns. A competing lifecycle claim is refused with `Busy`. Any operation
+waits up to five seconds behind a held one-shot admission claim, since
+admissions release quickly; a held lifecycle claim refuses it at once.
+Describe, inventory, and execs remain available while a claim is held, so a
+held claim never keeps a stop request from reaching a command.
 
 ## Failure and reconciliation
 
@@ -94,7 +97,7 @@ coordination while managed work is active. The mechanism coordinates cooperating
 provider clients; it is not an authorization boundary against Docker admins.
 
 Each daemon call that acquires, discovers, or releases a claim has a 60-second
-bound. Execution admission, stop and destroy have a 60-second operation
+bound. One-shot admission, stop and destroy have a 60-second operation
 bound; create and start have a six-minute bound to allow the service readiness
 budget. Create pulls the primary and service images before it takes
 the claim. Under the claim, the work after the primary exists is bounded to five
