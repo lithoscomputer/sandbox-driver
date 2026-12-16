@@ -11,6 +11,7 @@ use bollard::Docker;
 use bollard::container::{ListContainersOptions, RemoveContainerOptions};
 use bollard::models::ContainerInspectResponse;
 use bollard::network::ListNetworksOptions;
+use futures_util::future::join_all;
 use sandbox_driver::{
     AccessScope, CatalogOptions, Durability, Environment, EnvironmentName, Error, ExecControls,
     ExecSpec, LabelFilter, OneShotImage, OneShotSpec, OutputSink, ProviderEntry, ProviderKind,
@@ -103,6 +104,45 @@ async fn docker_passes_the_shared_contract_suite() {
     eprintln!("{report}");
     report.assert_pass();
     peer.shutdown().await.expect("peer shutdown");
+    catalog.shutdown().await.expect("shutdown");
+}
+
+/// Execs on one sandbox do not queue behind each other. 512 at once is
+/// about five times what the former per-exec claim admitted within its
+/// five-second wait.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live Docker daemon"]
+async fn many_execs_started_at_once_on_one_sandbox_all_succeed() {
+    let catalog = catalog(BTreeMap::from([("default", workload())]));
+    let sandbox = catalog
+        .builder("default")
+        .await
+        .expect("builder")
+        .create()
+        .await
+        .expect("create");
+    let execs = (0..512).map(|_| sandbox.exec(ExecSpec::argv(["true"]), ExecControls::default()));
+    let failures: Vec<_> = join_all(execs)
+        .await
+        .into_iter()
+        .filter_map(|result| match result {
+            Ok(outcome)
+                if outcome.termination == Termination::Exited && outcome.exit_code == Some(0) =>
+            {
+                None
+            }
+            Ok(outcome) => Some(format!("{outcome:?}")),
+            Err(error) => Some(error.to_string()),
+        })
+        .collect();
+    let cleanup = catalog.destroy(&sandbox.reference()).await;
+    assert!(
+        failures.is_empty(),
+        "{} of 512 execs failed, first: {:?}",
+        failures.len(),
+        failures.first()
+    );
+    cleanup.expect("cleanup");
     catalog.shutdown().await.expect("shutdown");
 }
 
