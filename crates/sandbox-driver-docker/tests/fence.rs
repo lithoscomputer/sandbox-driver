@@ -30,6 +30,16 @@ fn assert_busy<T>(result: sandbox_driver::Result<T>) {
     );
 }
 
+/// Docker refuses an exec in a container that is not running.
+#[track_caller]
+fn assert_not_running<T>(result: sandbox_driver::Result<T>) {
+    assert!(
+        matches!(&result, Err(Error::Provider(error)) if error.code.as_deref() == Some("409")),
+        "expected Docker to refuse the exec, got {:?}",
+        result.err()
+    );
+}
+
 async fn labeled(docker: &Docker, label: &str, id: &str) -> Vec<String> {
     docker
         .list_containers(Some(ListContainersOptions {
@@ -154,9 +164,19 @@ async fn verify_stop_fences_clients(
         let stopper = Arc::clone(&peer);
         let stopping = tokio::spawn(async move { stopper.stop().await });
         wait_for_label(&docker, "sh.sandbox-driver.fence", sandbox.id().as_str()).await;
+        // Execs take no claim: one started during the drain either ends
+        // with the container run or is refused once the run is over.
+        let draining_owner = Arc::clone(&sandbox);
+        let during_drain = tokio::spawn(async move {
+            draining_owner.exec().run(&ExecSpec::new("sleep").args(["600"])).await
+        });
         assert_busy(sandbox.start().await);
-        assert_busy(sandbox.exec().run(&ExecSpec::new("true")).await);
         stopping.await.expect("stop task")?;
+        match timeout(Duration::from_secs(10), during_drain).await.expect("drain ended the exec").expect("exec task") {
+            Ok(result) => assert!(!result.success(), "an exec outlived the stop: {result:?}"),
+            refused => assert_not_running(refused),
+        }
+        assert_not_running(sandbox.exec().run(&ExecSpec::new("true")).await);
         assert!(labeled(&docker, "sh.sandbox-driver.one-shot", sandbox.id().as_str()).await.is_empty());
         let _ = timeout(Duration::from_secs(10), command).await.expect("old exec ended").expect("exec task");
         let _ = timeout(Duration::from_secs(10), one_shot).await.expect("old one-shot ended").expect("one-shot task");
@@ -300,7 +320,6 @@ async fn a_visible_but_unready_creation_cannot_be_started_or_stopped_by_another_
         .expect("attach incomplete allocation");
     assert_busy(peer.start().await);
     assert_busy(peer.stop().await);
-    assert_busy(peer.exec().run(&ExecSpec::new("true")).await);
     let sandbox = creating
         .await
         .expect("create task")
@@ -420,4 +439,88 @@ async fn an_in_flight_creation_refuses_a_delete_by_name() {
         .expect("create task")
         .expect("ready creation");
     sandbox.delete().await.expect("cleanup");
+}
+
+/// Execs on one sandbox do not queue behind each other. 512 at once is
+/// about five times what the old per-exec claim admitted within its
+/// five-second wait.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live Docker daemon"]
+async fn many_execs_started_at_once_on_one_sandbox_all_succeed() {
+    let provider = DockerProvider::connect().await.expect("Docker is required");
+    let spec = SandboxSpec::new(SandboxSource::Image {
+        reference: IMAGE.to_owned(),
+    })
+    .name(format!("fence-burst-{}", process::id()));
+    let sandbox = provider.create(&spec, None).await.expect("create");
+    let execs: Vec<_> = (0..512)
+        .map(|_| {
+            let sandbox = Arc::clone(&sandbox);
+            tokio::spawn(async move { sandbox.exec().run(&ExecSpec::new("true")).await })
+        })
+        .collect();
+    let mut failures = Vec::new();
+    for exec in execs {
+        match exec.await.expect("exec task") {
+            Ok(result) if result.success() => {}
+            Ok(result) => failures.push(format!("{:?} {:?}", result.termination, result.exit_code)),
+            Err(error) => failures.push(error.to_string()),
+        }
+    }
+    let cleanup = sandbox.delete().await;
+    assert!(
+        failures.is_empty(),
+        "{} of 512 execs failed, first: {:?}",
+        failures.len(),
+        failures.first()
+    );
+    cleanup.expect("cleanup");
+}
+
+/// Dropping a caller at any point while its exec starts leaves nothing that
+/// blocks later work on the sandbox, from this client or a fresh one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live Docker daemon"]
+async fn an_exec_dropped_while_starting_leaves_the_sandbox_usable() {
+    let provider = DockerProvider::connect().await.expect("Docker is required");
+    let docker = Docker::connect_with_local_defaults().expect("Docker client");
+    let spec = SandboxSpec::new(SandboxSource::Image {
+        reference: IMAGE.to_owned(),
+    })
+    .name(format!("fence-dropped-{}", process::id()));
+    let sandbox = provider.create(&spec, None).await.expect("create");
+    // Starting an exec takes tens of milliseconds, so 2ms steps drop a
+    // caller at every stage of the start.
+    for millis in (0..=100).step_by(2) {
+        let exec = sandbox.exec();
+        let spec = ExecSpec::new("sleep").args(["30"]);
+        let _ = timeout(Duration::from_millis(millis), exec.run(&spec)).await;
+    }
+    let fresh = DockerProvider::connect().await.expect("fresh provider");
+    let result = async {
+        let peer = fresh.attach(sandbox.id(), None).await?;
+        let exec = sandbox.exec().run(&ExecSpec::new("true")).await?;
+        let peer_exec = peer.exec().run(&ExecSpec::new("true")).await?;
+        assert!(exec.success() && peer_exec.success());
+        sandbox.stop().await?;
+        fresh.delete(sandbox.id(), None).await
+    }
+    .await;
+    if result.is_err() {
+        // Clear whatever the dropped starts left so the daemon stays clean.
+        let id = sandbox.id().as_str();
+        for container in labeled(&docker, "sh.sandbox-driver.fence", id).await {
+            let _ = docker
+                .remove_container(
+                    &container,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+        }
+        let _ = sandbox.delete().await;
+    }
+    result.expect("exec, stop and delete after dropped exec starts");
 }
