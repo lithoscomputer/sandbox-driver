@@ -252,9 +252,10 @@ async fn services_and_one_shots_share_the_workload() {
     assert!(leftovers.is_empty(), "services left: {leftovers:?}");
 }
 
-/// A host workspace is the workload's working directory: the workload reads
-/// what the host put there, the host sees what it writes, and destroy
-/// leaves the directory to its owner.
+/// A host workspace is the workload's working directory: the workload and
+/// its one-shot containers read what the host put there, the host sees what
+/// they write, it survives stop and start, and destroy leaves the directory
+/// to its owner.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a live Docker daemon"]
 async fn a_host_workspace_is_shared_with_the_host() {
@@ -276,32 +277,64 @@ async fn a_host_workspace_is_shared_with_the_host() {
         .await
         .expect("create");
     let reference = sandbox.reference();
-    let (sink, output) = capture();
-    let outcome = sandbox
-        .exec(
-            ExecSpec::argv([
-                "sh",
-                "-c",
-                "cat seed.txt && echo from the workload > out.txt",
-            ]),
-            ExecControls {
-                sink: Some(sink),
-                ..ExecControls::default()
-            },
-        )
-        .await
-        .expect("exec");
+    let run = |command: &'static str| {
+        let sandbox = &sandbox;
+        async move {
+            let (sink, output) = capture();
+            let outcome = sandbox
+                .exec(ExecSpec::argv(["sh", "-c", command]), ExecControls {
+                    sink: Some(sink),
+                    ..ExecControls::default()
+                })
+                .await
+                .expect("exec");
+            assert_eq!(outcome.exit_code, Some(0), "{command}");
+            let output = output.lock().expect("output").clone();
+            String::from_utf8(output).expect("utf-8")
+        }
+    };
+    async {
+        assert_eq!(
+            run("cat seed.txt && echo from the workload > out.txt").await,
+            "from the host\n"
+        );
+
+        // A one-shot, as a container action runs, works in the same
+        // directory: it reads the workload's file and leaves its own.
+        let mut one_shot = OneShotSpec::new(OneShotImage::Image(IMAGE.to_owned()));
+        one_shot.entrypoint = Some("sh".to_owned());
+        one_shot.args = vec![
+            "-c".to_owned(),
+            "cat seed.txt out.txt > from-one-shot.txt".to_owned(),
+        ];
+        let outcome = sandbox
+            .containers()
+            .expect("containers capability")
+            .run(one_shot, ExecControls::default())
+            .await
+            .expect("one-shot");
+        assert_eq!(
+            (outcome.termination, outcome.exit_code),
+            (Termination::Exited, Some(0))
+        );
+
+        // The bind outlives a stop: what the host writes meanwhile is
+        // there after start, beside everything written before.
+        sandbox.stop().await.expect("stop");
+        fs::write(directory.join("while-stopped.txt"), "while stopped\n").expect("write");
+        sandbox.start().await.expect("start");
+        assert_eq!(
+            run("cat from-one-shot.txt while-stopped.txt").await,
+            "from the host\nfrom the workload\nwhile stopped\n"
+        );
+    }
+    .await;
     catalog.destroy(&reference).await.expect("destroy");
-    assert_eq!(outcome.exit_code, Some(0));
-    assert_eq!(
-        output.lock().expect("output").as_slice(),
-        b"from the host\n"
-    );
-    let written = fs::read_to_string(directory.join("out.txt"));
+    let written = fs::read_to_string(directory.join("from-one-shot.txt"));
     fs::remove_dir_all(&directory).expect("cleanup");
     assert_eq!(
         written.expect("destroy kept the directory"),
-        "from the workload\n"
+        "from the host\nfrom the workload\n"
     );
 }
 
