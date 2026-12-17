@@ -1,4 +1,5 @@
-//! Ownership decisions travel alongside diagnostics, never inside them.
+//! Whether a failure left its outcome unknown travels alongside its
+//! diagnostic, never inside it.
 
 use std::error::Error as StdError;
 
@@ -8,19 +9,21 @@ use serde_json::{Map, Value};
 
 use crate::daemon::docker_kind;
 
-/// Whether a failed operation has established that releasing its claim is safe.
+/// Whether a failed operation established what the daemon did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Disposition {
-    Release,
+enum Disposition {
+    /// The daemon answered; the failure is a definite refusal.
+    Settled,
+    /// The daemon's outcome is unknown, or termination is unconfirmed.
     Reconcile,
 }
 
 /// A private operation failure. Wrapping or combining its diagnostic cannot
-/// erase the ownership decision made when the failure was observed.
+/// erase the disposition decided when the failure was observed.
 #[derive(Debug)]
 pub(crate) struct Failure {
-    pub(super) error:       Box<Error>,
-    pub(super) disposition: Disposition,
+    error:       Box<Error>,
+    disposition: Disposition,
 }
 
 pub(crate) type WorkResult<T> = Result<T, Failure>;
@@ -34,8 +37,8 @@ impl Failure {
         }
     }
 
-    /// Combine ownership before rendering the two diagnostics. The renderer
-    /// may choose either source without changing the claim's disposition.
+    /// Combine dispositions before rendering the two diagnostics. The
+    /// renderer may choose either source without changing the disposition.
     pub(crate) fn combine_with(
         self,
         other: Self,
@@ -46,7 +49,7 @@ impl Failure {
         {
             Disposition::Reconcile
         } else {
-            Disposition::Release
+            Disposition::Settled
         };
         Self {
             error: Box::new(render(*self.error, *other.error)),
@@ -57,7 +60,7 @@ impl Failure {
     /// Preserve both failures, preferring a reconciliation diagnostic for
     /// callers that branch on the existing public error code.
     pub(crate) fn combine(self, other: Self) -> Self {
-        let (first, second) = if self.disposition == Disposition::Release
+        let (first, second) = if self.disposition == Disposition::Settled
             && other.disposition == Disposition::Reconcile
         {
             (other, self)
@@ -83,14 +86,34 @@ impl Failure {
         })
     }
 
+    /// The public error. An unknown outcome is reported with provider code
+    /// `transport` unless the diagnostic already says what remains
+    /// (`fence_leaked` or `incomplete_cleanup`).
     pub(crate) fn into_error(self) -> Error {
-        *self.error
+        let error = *self.error;
+        if self.disposition == Disposition::Settled {
+            return error;
+        }
+        if let Error::Provider(failure) = &error {
+            if matches!(
+                failure.code.as_deref(),
+                Some("fence_leaked" | "incomplete_cleanup")
+            ) {
+                return error;
+            }
+        }
+        let cause = diagnostic(&error);
+        let mut failure =
+            ProviderError::with_source(docker_kind(), "daemon outcome is unknown", error);
+        failure.code = Some("transport".to_owned());
+        failure.detail = Some(serde_json::json!({"outcome": "unknown", "cause": cause}));
+        Error::Provider(failure)
     }
 }
 
 /// Include structured provider detail as well as the shared report, so an
 /// outer failure does not erase cleanup identities or earlier paired errors.
-pub(super) fn diagnostic(error: &Error) -> Value {
+fn diagnostic(error: &Error) -> Value {
     let mut report =
         serde_json::to_value(ErrorReport::from(error)).expect("error report serializes");
     if let Error::Provider(failure) = error {
@@ -105,7 +128,7 @@ impl From<Error> for Failure {
         let disposition = if outcome_unknown(&error) {
             Disposition::Reconcile
         } else {
-            Disposition::Release
+            Disposition::Settled
         };
         Self {
             error: Box::new(error),
@@ -124,7 +147,7 @@ pub(crate) fn combine(first: WorkResult<()>, second: WorkResult<()>) -> WorkResu
     }
 }
 
-/// Classify an infrastructure error on entry to the fenced operation. An HTTP
+/// Classify an infrastructure error on entry to an operation. An HTTP
 /// response from a gateway is not proof of the upstream mutation's outcome.
 pub(crate) fn outcome_unknown(error: &Error) -> bool {
     let mut cause: Option<&(dyn StdError + 'static)> = Some(error);

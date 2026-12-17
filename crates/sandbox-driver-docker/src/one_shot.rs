@@ -67,6 +67,21 @@ impl DockerOneShot {
         }
     }
 
+    /// When the sandbox's current run started, refusing a sandbox that is
+    /// not running. A sandbox state, not a spec field, decides admission.
+    /// Docker reports a paused container as running, so classify it.
+    async fn running_sandbox(&self) -> Result<Option<String>> {
+        let inspect = self.container.inspect().await?;
+        let state = map_state(&inspect);
+        if state != SandboxState::Running {
+            return Err(Error::Provider(ProviderError::new(
+                docker_kind(),
+                format!("one-shot requires a running sandbox, not {state:?}"),
+            )));
+        }
+        Ok(inspect.state.and_then(|state| state.started_at))
+    }
+
     /// Pulls a registry image, retrying once for the fallback platform
     /// when the daemon's own has no manifest.
     async fn ensure_registry_image(&self, reference: &str) -> Result<()> {
@@ -424,32 +439,29 @@ impl OneShot for DockerOneShot {
                 .into_result(termination, None, started.elapsed(), false));
             }
         };
-        // Releasing the fence can fail after the one-shot started; remove it
-        // then rather than leave it running with nobody draining its output.
+        // Admission can fail after the one-shot started; remove it then
+        // rather than leave it running with nobody draining its output.
         let mut created = None;
-        let admitted = fence::run(
-            &self.container.docker,
-            &self.container.id,
-            Operation::Admit,
-            async {
-                // A sandbox state, not a spec field, decides admission. Docker
-                // reports a paused container as running, so classify it.
-                let state = map_state(&self.container.inspect().await?);
-                if state != SandboxState::Running {
-                    return Err(Error::Provider(ProviderError::new(
-                        docker_kind(),
-                        format!("one-shot requires a running sandbox, not {state:?}"),
-                    ))
-                    .into());
-                }
-                let container = OneShotContainer::create(
-                    &self.container.docker,
-                    self.container_config(spec, image),
-                )
-                .await?;
-                created.insert(container).attach_and_start().await
-            },
-        )
+        let admitted = fence::run(&self.container.id, Operation::Admit, async {
+            let run = self.running_sandbox().await?;
+            let container = OneShotContainer::create(
+                &self.container.docker,
+                self.container_config(spec, image),
+            )
+            .await?;
+            let output = created.insert(container).attach_and_start().await?;
+            // A stop sweeps one-shots after the primary has stopped, so it
+            // misses one created after that sweep. Such a one-shot started
+            // after the run it was admitted to ended; it must not outlive it.
+            if self.running_sandbox().await? != run {
+                return Err(Error::Provider(ProviderError::new(
+                    docker_kind(),
+                    "the sandbox stopped while the one-shot started",
+                ))
+                .into());
+            }
+            Ok(output)
+        })
         .await;
         let output = match admitted {
             Ok(output) => output,

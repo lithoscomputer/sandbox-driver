@@ -1,18 +1,16 @@
-//! Real daemon tests of the cross-client fence. Run explicitly with
+//! Real daemon tests of the stop fence across clients, and of cleanup by one
+//! client after another was interrupted. Run explicitly with
 //! `cargo test -p sandbox-driver-docker --test fence -- --ignored`.
 
 use std::collections::HashMap;
 use std::process;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bollard::Docker;
-use bollard::container::{
-    Config, CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, TopOptions,
-};
+use bollard::container::ListContainersOptions;
 use sandbox_driver::{
     Error, ExecControls, ExecSpec, OneShotSpec, SandboxProvider, SandboxSource, SandboxSpec,
-    Termination,
 };
 use sandbox_driver_docker::DockerProvider;
 use sandbox_driver_protocol::PluginProvider;
@@ -20,15 +18,6 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 const IMAGE: &str = "ghcr.io/fabro-sh/dhi-alpine-base:3.23-dev-2026-06-17";
-
-#[track_caller]
-fn assert_busy<T>(result: sandbox_driver::Result<T>) {
-    assert!(
-        matches!(&result, Err(Error::Provider(error)) if error.code.as_deref() == Some("busy")),
-        "expected busy, got {:?}",
-        result.err()
-    );
-}
 
 /// Docker refuses an exec in a container that is not running.
 #[track_caller]
@@ -64,32 +53,9 @@ async fn wait_for_label(docker: &Docker, label: &str, id: &str) {
     .expect("operation reached admission");
 }
 
-/// Waits until `command` runs in the sandbox and its admission claim is gone.
-/// `docker top` reads processes without an exec, so it needs no admission.
-async fn wait_for_admission(docker: &Docker, id: &str, claim: &str, command: &str) {
-    timeout(Duration::from_secs(10), async {
-        loop {
-            let running = docker
-                .top_processes(id, None::<TopOptions<String>>)
-                .await
-                .expect("list sandbox processes")
-                .processes
-                .unwrap_or_default()
-                .iter()
-                .any(|process| process.iter().any(|field| field.contains(command)));
-            if running && docker.inspect_container(claim, None).await.is_err() {
-                return;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("command admitted");
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a live Docker daemon"]
-async fn stop_fences_other_clients_exec_and_one_shots_and_blocks_start_during_drain() {
+async fn stop_fences_other_clients_exec_and_one_shots() {
     let provider = DockerProvider::connect().await.expect("Docker is required");
     let other = DockerProvider::connect().await.expect("second provider");
     verify_stop_fences_clients(&provider, &other, "embedded").await;
@@ -163,14 +129,13 @@ async fn verify_stop_fences_clients(
         }).await.expect("exec began");
         let stopper = Arc::clone(&peer);
         let stopping = tokio::spawn(async move { stopper.stop().await });
-        wait_for_label(&docker, "sh.sandbox-driver.fence", sandbox.id().as_str()).await;
-        // Execs take no claim: one started during the drain either ends
-        // with the container run or is refused once the run is over.
+        sleep(Duration::from_millis(200)).await;
+        // An exec started during the drain either ends with the container
+        // run or is refused once the run is over.
         let draining_owner = Arc::clone(&sandbox);
         let during_drain = tokio::spawn(async move {
             draining_owner.exec().run(&ExecSpec::new("sleep").args(["600"])).await
         });
-        assert_busy(sandbox.start().await);
         stopping.await.expect("stop task")?;
         match timeout(Duration::from_secs(10), during_drain).await.expect("drain ended the exec").expect("exec task") {
             Ok(result) => assert!(!result.success(), "an exec outlived the stop: {result:?}"),
@@ -195,250 +160,6 @@ async fn verify_stop_fences_clients(
     let cleanup = sandbox.delete().await;
     result.expect("fence behavior");
     cleanup.expect("cleanup sandbox");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a live Docker daemon"]
-async fn cancelled_drain_retains_ownership_and_never_replays_or_takes_over() {
-    let provider = DockerProvider::connect().await.expect("Docker is required");
-    let other = DockerProvider::connect().await.expect("second provider");
-    let docker = Docker::connect_with_local_defaults().expect("Docker client");
-    let name = format!("fence-cancelled-{}", process::id());
-    let sandbox = provider
-        .create(
-            &SandboxSpec::new(SandboxSource::Image {
-                reference: IMAGE.to_owned(),
-            })
-            .name(&name),
-            None,
-        )
-        .await
-        .expect("create");
-    let peer = other
-        .attach(sandbox.id(), None)
-        .await
-        .expect("independent attach");
-    let stopper = Arc::clone(&sandbox);
-    let stopping = tokio::spawn(async move { stopper.stop().await });
-    wait_for_label(&docker, "sh.sandbox-driver.fence", sandbox.id().as_str()).await;
-    stopping.abort();
-    let _ = stopping.await;
-    assert_busy(peer.start().await);
-    assert_busy(peer.stop().await);
-    // Test-only operator reconciliation: removal confirms the primary can no
-    // longer execute. The cancelled request only stops resources; it cannot
-    // recreate them. Do not infer safety from an elapsed lease timeout.
-    let markers = labeled(&docker, "sh.sandbox-driver.fence", sandbox.id().as_str()).await;
-    docker
-        .remove_container(
-            sandbox.id().as_str(),
-            Some(RemoveContainerOptions {
-                force: true,
-                v: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .expect("remove test primary");
-    // The retained claim must still be found when Docker can no longer
-    // resolve the original name or short ID through the primary container.
-    let mut retries = Vec::new();
-    for alias in [sandbox.id().as_str(), &sandbox.id().as_str()[..12], &name] {
-        retries.push(
-            other
-                .delete(
-                    &sandbox_driver::SandboxId::try_new(alias).expect("alias"),
-                    None,
-                )
-                .await,
-        );
-    }
-    let retained = labeled(&docker, "sh.sandbox-driver.fence", sandbox.id().as_str()).await;
-    for container in markers {
-        docker
-            .remove_container(
-                &container,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    v: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .expect("remove test primary and markers");
-    }
-    sandbox.delete().await.expect("cleanup");
-    assert!(
-        !retained.is_empty(),
-        "retry must not release retained ownership"
-    );
-    for retry in retries {
-        assert_busy(retry);
-    }
-    other
-        .delete(
-            &sandbox_driver::SandboxId::try_new(name).expect("name"),
-            None,
-        )
-        .await
-        .expect("delete by name after reconciliation");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a live Docker daemon"]
-async fn a_visible_but_unready_creation_cannot_be_started_or_stopped_by_another_client() {
-    let provider = DockerProvider::connect().await.expect("Docker is required");
-    let other = DockerProvider::connect().await.expect("second provider");
-    let docker = Docker::connect_with_local_defaults().expect("Docker client");
-    let name = format!("fence-creation-{}", process::id());
-    let mut spec = SandboxSpec::new(SandboxSource::Image {
-        reference: IMAGE.to_owned(),
-    })
-    .name(&name);
-    spec.provider_config = serde_json::json!({"sidecars": [{
-        "name": "service", "image": IMAGE,
-        "entrypoint": ["sh", "-c", "sleep 3; touch /ready; exec sleep 600"],
-        "health": {"cmd": "test -e /ready", "interval_ms": 100, "retries": 100}
-    }]});
-    let creating = tokio::spawn(async move { provider.create(&spec, None).await });
-    timeout(Duration::from_secs(10), async {
-        loop {
-            if docker.inspect_container(&name, None).await.is_ok() {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("primary became visible");
-    let peer = other
-        .attach(
-            &sandbox_driver::SandboxId::try_new(name).expect("name"),
-            None,
-        )
-        .await
-        .expect("attach incomplete allocation");
-    assert_busy(peer.start().await);
-    assert_busy(peer.stop().await);
-    let sandbox = creating
-        .await
-        .expect("create task")
-        .expect("ready creation");
-    let exec = sandbox.exec().run(&ExecSpec::new("true")).await;
-    let cleanup = sandbox.delete().await;
-    assert!(exec.expect("exec after create").success());
-    cleanup.expect("cleanup");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a live Docker daemon"]
-async fn a_held_lifecycle_claim_does_not_keep_a_timeout_from_stopping_a_command() {
-    let provider = DockerProvider::connect().await.expect("Docker is required");
-    let docker = Docker::connect_with_local_defaults().expect("Docker client");
-    let spec = SandboxSpec::new(SandboxSource::Image {
-        reference: IMAGE.to_owned(),
-    })
-    .name(format!("fence-control-{}", process::id()));
-    let sandbox = Arc::new(provider.create(&spec, None).await.expect("create"));
-    let runner = Arc::clone(&sandbox);
-    let running = tokio::spawn(async move {
-        runner
-            .exec()
-            .run(
-                &ExecSpec::new("sleep")
-                    .args(["600"])
-                    .timeout(Duration::from_secs(3)),
-            )
-            .await
-    });
-    // Once the command is admitted, stand in for another client's lifecycle
-    // claim, using the marker name recorded on the primary.
-    let id = sandbox.id().as_str();
-    let inspect = docker
-        .inspect_container(id, None)
-        .await
-        .expect("inspect primary");
-    let name = inspect
-        .config
-        .and_then(|config| config.labels)
-        .and_then(|labels| labels.get("sh.sandbox-driver.fence-name").cloned())
-        .expect("primary records its fence name");
-    wait_for_admission(&docker, id, &name, "sleep 600").await;
-    let marker = docker
-        .create_container(
-            Some(CreateContainerOptions {
-                name:     name.clone(),
-                platform: None,
-            }),
-            Config {
-                image: inspect.image.clone(),
-                entrypoint: Some(vec!["/bin/false".to_owned()]),
-                labels: Some(HashMap::from([
-                    ("sh.sandbox-driver.fence".to_owned(), id.to_owned()),
-                    (
-                        "sh.sandbox-driver.fence-operation".to_owned(),
-                        "start".to_owned(),
-                    ),
-                ])),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("hold the claim");
-    let result = timeout(Duration::from_secs(30), running)
-        .await
-        .expect("timeout ends the command")
-        .expect("exec task");
-    docker
-        .remove_container(
-            &marker.id,
-            Some(RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .expect("release the claim");
-    let cleanup = sandbox.delete().await;
-    assert_eq!(
-        result.expect("stopped run").termination,
-        Termination::TimedOut
-    );
-    cleanup.expect("cleanup");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a live Docker daemon"]
-async fn an_in_flight_creation_refuses_a_delete_by_name() {
-    let provider = DockerProvider::connect().await.expect("Docker is required");
-    let other = DockerProvider::connect().await.expect("second provider");
-    let docker = Docker::connect_with_local_defaults().expect("Docker client");
-    let name = format!("fence-creating-{}", process::id());
-    let mut spec = SandboxSpec::new(SandboxSource::Image {
-        reference: IMAGE.to_owned(),
-    })
-    .name(&name);
-    spec.provider_config = serde_json::json!({"sidecars": [{
-        "name": "service", "image": IMAGE,
-        "entrypoint": ["sh", "-c", "sleep 3; touch /ready; exec sleep 600"],
-        "health": {"cmd": "test -e /ready", "interval_ms": 100, "retries": 100}
-    }]});
-    let creating = tokio::spawn(async move { provider.create(&spec, None).await });
-    // Whether or not the primary is visible yet, the claim is found by name.
-    wait_for_label(&docker, "sh.sandbox-driver.fence", &name).await;
-    assert_busy(
-        other
-            .delete(
-                &sandbox_driver::SandboxId::try_new(name).expect("name"),
-                None,
-            )
-            .await,
-    );
-    let sandbox = creating
-        .await
-        .expect("create task")
-        .expect("ready creation");
-    sandbox.delete().await.expect("cleanup");
 }
 
 /// Execs on one sandbox do not queue behind each other. 512 at once is
@@ -483,7 +204,6 @@ async fn many_execs_started_at_once_on_one_sandbox_all_succeed() {
 #[ignore = "requires a live Docker daemon"]
 async fn an_exec_dropped_while_starting_leaves_the_sandbox_usable() {
     let provider = DockerProvider::connect().await.expect("Docker is required");
-    let docker = Docker::connect_with_local_defaults().expect("Docker client");
     let spec = SandboxSpec::new(SandboxSource::Image {
         reference: IMAGE.to_owned(),
     })
@@ -507,20 +227,154 @@ async fn an_exec_dropped_while_starting_leaves_the_sandbox_usable() {
     }
     .await;
     if result.is_err() {
-        // Clear whatever the dropped starts left so the daemon stays clean.
-        let id = sandbox.id().as_str();
-        for container in labeled(&docker, "sh.sandbox-driver.fence", id).await {
-            let _ = docker
-                .remove_container(
-                    &container,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await;
-        }
         let _ = sandbox.delete().await;
     }
     result.expect("exec, stop and delete after dropped exec starts");
+}
+
+/// A worker killed mid-create or mid-stop leaves nothing that blocks
+/// another client: a fresh provider stops, restarts, and deletes what it
+/// left, and no lock container remains.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live Docker daemon"]
+async fn another_client_cleans_up_after_an_interrupted_create_and_stop() {
+    let docker = Docker::connect_with_local_defaults().expect("Docker client");
+    let worker = Arc::new(DockerProvider::connect().await.expect("Docker is required"));
+    let name = format!("fence-interrupted-{}", process::id());
+    // The service never becomes ready, so creation is still running when
+    // its worker is killed.
+    let mut spec = SandboxSpec::new(SandboxSource::Image {
+        reference: IMAGE.to_owned(),
+    })
+    .name(&name);
+    spec.provider_config = serde_json::json!({"sidecars": [{
+        "name": "service", "image": IMAGE, "entrypoint": ["sleep", "600"],
+        "health": {"cmd": "false", "interval_ms": 100, "retries": 1000}
+    }]});
+    let creator = Arc::clone(&worker);
+    let creating = tokio::spawn(async move { creator.create(&spec, None).await });
+    timeout(Duration::from_secs(60), async {
+        while docker.inspect_container(&name, None).await.is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("primary became visible");
+    // Let creation reach its readiness wait, then kill it.
+    sleep(Duration::from_secs(2)).await;
+    creating.abort();
+    assert!(creating.await.is_err_and(|error| error.is_cancelled()));
+
+    let stopped_name = format!("fence-interrupted-stop-{}", process::id());
+    let stopping = worker
+        .create(
+            &SandboxSpec::new(SandboxSource::Image {
+                reference: IMAGE.to_owned(),
+            })
+            .name(&stopped_name),
+            None,
+        )
+        .await
+        .expect("create");
+    let stop = tokio::spawn(async move { stopping.stop().await });
+    sleep(Duration::from_millis(300)).await;
+    stop.abort();
+    let _ = stop.await;
+
+    let cleaner = DockerProvider::connect().await.expect("fresh provider");
+    let interrupted_stop = cleaner
+        .attach(
+            &sandbox_driver::SandboxId::try_new(stopped_name.clone()).expect("name"),
+            None,
+        )
+        .await
+        .expect("attach");
+    interrupted_stop
+        .stop()
+        .await
+        .expect("stop after interrupted stop");
+    interrupted_stop.start().await.expect("start after stop");
+    for name in [name, stopped_name] {
+        let id = docker
+            .inspect_container(&name, None)
+            .await
+            .expect("inspect")
+            .id
+            .expect("id");
+        cleaner
+            .delete(
+                &sandbox_driver::SandboxId::try_new(name.clone()).expect("name"),
+                None,
+            )
+            .await
+            .expect("delete after interruption");
+        assert!(docker.inspect_container(&name, None).await.is_err());
+        let network = format!("{name}-net");
+        assert!(
+            labeled(&docker, "sh.sandbox-driver.network", &network)
+                .await
+                .is_empty()
+        );
+        assert!(
+            labeled(&docker, "sh.sandbox-driver.fence", &id)
+                .await
+                .is_empty()
+        );
+        assert!(
+            labeled(&docker, "sh.sandbox-driver.fence", &name)
+                .await
+                .is_empty()
+        );
+    }
+}
+
+/// One-shots admitted just before, during and after a stop end with it,
+/// though no lock keeps them from racing its sweep: each one-shot run
+/// returns within seconds of the stop, not when its command would end.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live Docker daemon"]
+async fn one_shots_admitted_around_a_stop_end_with_it() {
+    let docker = Docker::connect_with_local_defaults().expect("Docker client");
+    let provider = DockerProvider::connect().await.expect("Docker is required");
+    let spec = SandboxSpec::new(SandboxSource::Image {
+        reference: IMAGE.to_owned(),
+    })
+    .name(format!("fence-one-shots-{}", process::id()));
+    let sandbox = provider.create(&spec, None).await.expect("create");
+    let runs: Vec<_> = (0..40_u32)
+        .map(|index| {
+            let sandbox = Arc::clone(&sandbox);
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(25) * index).await;
+                let result = sandbox
+                    .one_shot()
+                    .expect("one-shot")
+                    .run(
+                        &OneShotSpec::registry(IMAGE).args(["sleep", "120"]),
+                        ExecControls::buffered(),
+                    )
+                    .await;
+                (Instant::now(), result.is_ok())
+            })
+        })
+        .collect();
+    sleep(Duration::from_millis(500)).await;
+    sandbox.stop().await.expect("stop");
+    let stopped = Instant::now();
+    let mut admitted = 0;
+    for run in runs {
+        let (ended, ok) = run.await.expect("one-shot task");
+        assert!(
+            ended.saturating_duration_since(stopped) < Duration::from_secs(15),
+            "a one-shot outlived the stop"
+        );
+        admitted += usize::from(ok);
+    }
+    assert!(
+        labeled(&docker, "sh.sandbox-driver.one-shot", sandbox.id().as_str())
+            .await
+            .is_empty()
+    );
+    sandbox.delete().await.expect("cleanup");
+    assert!(admitted > 0, "no one-shot was admitted before the stop");
 }
