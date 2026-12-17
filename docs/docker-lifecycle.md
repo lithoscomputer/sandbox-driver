@@ -157,7 +157,7 @@ daemon paused out of band unpauses it, so its processes carry on.
   covers `host_workspace` and a `binds` entry at the working directory alike.
   Under rootless Docker or Docker Desktop the workload's root already maps to
   the owner, so nothing changes. A failed hand-back fails the stop or delete
-  with `Unhealthy`; the image needs `sh`, `stat`, `find` and `chown`.
+  with `Unhealthy`; the image needs the POSIX `sh`, `ls`, `find` and `chown`.
 - **Labels** under `sh.sandbox-driver.` are reserved. Docker merges an image's
   own labels into the container's, so the caller's keys are recorded in
   `sh.sandbox-driver.labels` and only those are reported by `status` and

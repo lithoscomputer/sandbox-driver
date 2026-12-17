@@ -28,13 +28,14 @@ const TARGET: &str = "/sandbox-driver-workspace";
 const HAND_BACK_DEADLINE: Duration = Duration::from_secs(300);
 
 /// Gives every entry the directory's own owner, as the container sees it.
-/// BusyBox `find` has no `-uid`; `-user` and `-group` take numeric ids in
-/// both BusyBox and GNU `find`.
 /// Under rootless Docker or Docker Desktop the sandbox's root already maps
-/// to that owner, so nothing differs and nothing changes.
+/// to that owner, so nothing differs and nothing changes. Only POSIX tools,
+/// which Docker already requires of a workload image: `ls -n` prints the
+/// owner's numeric ids, and `-user` and `-group` take them (BusyBox `find`
+/// has no `-uid`).
 const HAND_BACK: &str = r#"set -e
-owner=$(stat -c %u:%g "$0")
-find "$0" \( ! -user "${owner%:*}" -o ! -group "${owner#*:}" \) -exec chown -h "$owner" {} +"#;
+set -- $(ls -ldn "$0")
+find "$0" \( ! -user "$3" -o ! -group "$4" \) -exec chown -h "$3:$4" {} +"#;
 
 /// The read-write host directory bound at a container's working directory,
 /// with the image whose tools hand it back.
@@ -104,7 +105,7 @@ impl HostWorkspace {
                 docker_kind(),
                 format!(
                     "handing {} back to its owner failed with exit status {code}; the image needs \
-                     sh, stat, find and chown",
+                     sh, ls, find and chown",
                     self.host
                 ),
             ))),
