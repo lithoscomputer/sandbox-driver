@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
+use std::{env, fs, process};
 
 use async_trait::async_trait;
 use bollard::Docker;
@@ -208,6 +210,59 @@ async fn services_and_one_shots_share_the_workload() {
         .await
         .expect("list");
     assert!(leftovers.is_empty(), "services left: {leftovers:?}");
+}
+
+/// A host workspace is the workload's working directory: the workload reads
+/// what the host put there, the host sees what it writes, and destroy
+/// leaves the directory to its owner.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live Docker daemon"]
+async fn a_host_workspace_is_shared_with_the_host() {
+    let directory =
+        env::temp_dir().join(format!("sandbox-driver-host-workspace-{}", process::id()));
+    fs::create_dir_all(&directory).expect("directory");
+    // The image's user need not own the directory.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).expect("permissions");
+    fs::write(directory.join("seed.txt"), "from the host\n").expect("seed");
+    let mut spec = workload();
+    spec.host_workspace = Some(directory.to_string_lossy().into_owned());
+    spec.working_directory = Some("/workspace".to_owned());
+    let catalog = catalog(BTreeMap::from([("host", spec)]));
+    let sandbox = catalog
+        .builder("host")
+        .await
+        .expect("builder")
+        .create()
+        .await
+        .expect("create");
+    let reference = sandbox.reference();
+    let (sink, output) = capture();
+    let outcome = sandbox
+        .exec(
+            ExecSpec::argv([
+                "sh",
+                "-c",
+                "cat seed.txt && echo from the workload > out.txt",
+            ]),
+            ExecControls {
+                sink: Some(sink),
+                ..ExecControls::default()
+            },
+        )
+        .await
+        .expect("exec");
+    catalog.destroy(&reference).await.expect("destroy");
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(
+        output.lock().expect("output").as_slice(),
+        b"from the host\n"
+    );
+    let written = fs::read_to_string(directory.join("out.txt"));
+    fs::remove_dir_all(&directory).expect("cleanup");
+    assert_eq!(
+        written.expect("destroy kept the directory"),
+        "from the workload\n"
+    );
 }
 
 /// Only the caller's labels come back, though the image carries its own,

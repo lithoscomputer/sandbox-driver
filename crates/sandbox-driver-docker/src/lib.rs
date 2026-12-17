@@ -32,7 +32,8 @@
 //!
 //! The sandbox owns its workspace: the working directory is a Docker
 //! volume created with the container and removed with it, unless the
-//! caller's `provider_config.binds` mounts a host directory there. Every
+//! spec's `host_workspace` or the caller's `provider_config.binds` mounts a
+//! host directory there. Every
 //! [`sandbox_driver::legacy::OneShot`] container the sandbox runs mounts the
 //! same volume at the same path and joins the sandbox container's network
 //! namespace, so it sees the workspace, the sidecars, and the daemon host

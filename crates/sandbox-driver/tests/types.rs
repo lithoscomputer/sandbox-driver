@@ -325,6 +325,8 @@ fn portable_validation_rejects_unsafe_or_empty_requests() {
         json!({"source": {"image": "ubuntu:24.04"}, "credential": ""}),
         json!({"source": {"image": "ubuntu:24.04"}, "host_workspace": "", "working_directory": "/workspace"}),
         json!({"source": {"image": "ubuntu:24.04"}, "host_workspace": "/srv/checkout"}),
+        json!({"source": {"image": "ubuntu:24.04"}, "host_workspace": "checkout", "working_directory": "/workspace"}),
+        json!({"source": {"image": "ubuntu:24.04"}, "host_workspace": "/srv/checkout", "working_directory": "workspace"}),
         json!({"source": "host_directory", "host_workspace": "/srv/checkout", "working_directory": "/srv/run"}),
         json!({"source": {"image": "ubuntu:24.04"}, "env": {"": "value"}}),
         json!({"source": {"image": "ubuntu:24.04"}, "env": {"A=B": "value"}}),

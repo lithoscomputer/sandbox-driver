@@ -104,9 +104,9 @@ pub(crate) fn plan(
     if spec.credential.is_some() {
         return Err(unsupported("credential"));
     }
-    // Refused by name until Docker mounts it. A local daemon's descriptor
-    // already reports `mounts_host_paths`, for `provider_config.binds`.
-    if spec.host_workspace.is_some() {
+    // Only a local daemon sees this host's directories; its descriptor
+    // reports `mounts_host_paths` for exactly that reason.
+    if spec.host_workspace.is_some() && !local {
         return Err(unsupported("host_workspace"));
     }
     // Refused by name until Docker honours the portable field; until then
@@ -144,7 +144,7 @@ pub(crate) fn plan(
             message: format!("labels under {RESERVED_LABEL_PREFIX} are reserved"),
         });
     }
-    let options: DockerSpecOptions = serde_json::from_value(serde_json::Value::Object(
+    let mut options: DockerSpecOptions = serde_json::from_value(serde_json::Value::Object(
         spec.provider_config.clone().into_iter().collect(),
     ))
     .map_err(|error| Error::InvalidSpec {
@@ -155,6 +155,34 @@ pub(crate) fn plan(
         return Err(Error::InvalidSpec {
             path:    "provider_config.binds".to_owned(),
             message: "host paths cannot be mounted from a remote docker daemon".to_owned(),
+        });
+    }
+    // `validate` guarantees a working directory beside a host workspace.
+    if let (Some(host), Some(target)) = (&spec.host_workspace, &spec.working_directory) {
+        // Docker separates a bind's paths and mode with `:`.
+        for (path, value) in [("host_workspace", host), ("working_directory", target)] {
+            if value.contains(':') {
+                return Err(Error::InvalidSpec {
+                    path:    path.to_owned(),
+                    message: "docker cannot bind a path containing ':'".to_owned(),
+                });
+            }
+        }
+        if options
+            .binds
+            .iter()
+            .any(|bind| bind.container.trim_end_matches('/') == target.trim_end_matches('/'))
+        {
+            return Err(Error::InvalidSpec {
+                path:    "provider_config.binds".to_owned(),
+                message: "a bind at working_directory conflicts with host_workspace".to_owned(),
+            });
+        }
+        // A bind at the working directory replaces the workspace volume.
+        options.binds.push(BindMount {
+            host:      host.clone(),
+            container: target.clone(),
+            mode:      None,
         });
     }
 
@@ -476,6 +504,39 @@ mod tests {
     }
 
     #[test]
+    fn a_local_host_workspace_replaces_the_workspace_volume() {
+        let mut spec = image();
+        spec.host_workspace = Some("/srv/checkout".to_owned());
+        spec.working_directory = Some("/work/".to_owned());
+        let plan = plan(&spec, &SecretValues::default(), true).expect("plan");
+        let host = plan.config.host_config.as_ref().expect("host config");
+        assert_eq!(
+            host.binds.as_deref(),
+            Some(&["/srv/checkout:/work/:rw".to_owned()][..])
+        );
+        assert_eq!(host.mounts, None, "no workspace volume beside the bind");
+
+        assert_eq!(
+            super::plan(&spec, &SecretValues::default(), false).err(),
+            Some(unsupported("host_workspace"))
+        );
+        let mut conflicting = spec.clone();
+        conflicting.provider_config.insert(
+            "binds".to_owned(),
+            json!([{"host": "/tmp", "container": "/work"}]),
+        );
+        assert!(matches!(
+            super::plan(&conflicting, &SecretValues::default(), true).err(),
+            Some(Error::InvalidSpec { path, .. }) if path == "provider_config.binds"
+        ));
+        spec.host_workspace = Some("/srv/a:b".to_owned());
+        assert!(matches!(
+            super::plan(&spec, &SecretValues::default(), true).err(),
+            Some(Error::InvalidSpec { path, .. }) if path == "host_workspace"
+        ));
+    }
+
+    #[test]
     fn unsupported_requests_are_refused_by_name() {
         let refused = |spec: SandboxSpec| plan(&spec, &SecretValues::default(), true).err();
         let mut spec = image();
@@ -494,10 +555,6 @@ mod tests {
         let mut spec = image();
         spec.credential = Some("registry".to_owned());
         assert_eq!(refused(spec), Some(unsupported("credential")));
-        let mut spec = image();
-        spec.host_workspace = Some("/srv/checkout".to_owned());
-        spec.working_directory = Some("/workspace".to_owned());
-        assert_eq!(refused(spec), Some(unsupported("host_workspace")));
         let mut spec = image();
         spec.container = Some(ContainerSpec {
             platform: Some("linux/amd64".to_owned()),
