@@ -115,12 +115,10 @@ impl DockerProvider {
         inspect_container(&self.docker, container_id).await
     }
 
-    /// Creates the planned sandbox under its creation claim. `name` is the
-    /// caller's requested name, which a delete of that name sees before the
-    /// primary exists.
+    /// Creates the planned sandbox. `name` is the caller's requested name.
     pub(crate) async fn create_handle(
         &self,
-        mut plan: Box<ContainerPlan>,
+        plan: Box<ContainerPlan>,
         name: Option<String>,
         events: Option<EventContext>,
     ) -> Result<Arc<DockerSandbox>> {
@@ -140,9 +138,8 @@ impl DockerProvider {
                     )
                     .await?;
                     sidecars::prepare_images(&self.docker, &plan.sidecars).await?;
-                    let fence_name = fence::reserve_creation(&mut plan.config.labels);
-                    let owner = name.as_deref().unwrap_or(&fence_name);
-                    fence::create(&self.docker, &plan.image, &fence_name, owner, async {
+                    let id = name.as_deref().unwrap_or_default();
+                    fence::run(id, Operation::Create, async {
                         let created = CreatedContainer::create(&self.docker, &plan).await?;
                         let provisioning = async {
                             let event_id =
@@ -155,7 +152,7 @@ impl DockerProvider {
                             created.verify_running(&self.kind).await
                         };
                         // A timeout here still removes what creation made; one
-                        // left to the claim's bound would drop that cleanup.
+                        // left to the operation's bound would drop that cleanup.
                         let started =
                             match time::timeout(fence::PROVISIONING_WORK, provisioning).await {
                                 Ok(Ok(started)) => started,
@@ -307,8 +304,7 @@ impl SandboxProvider for DockerProvider {
                                 one_shot::sweep(&self.docker, id.as_str()).await?;
                                 Ok(sidecars::sweep_owned(&self.docker, id.as_str()).await?)
                             };
-                            return fence::run(&self.docker, id.as_str(), Operation::Delete, sweep)
-                                .await;
+                            return fence::run(id.as_str(), Operation::Delete, sweep).await;
                         }
                         Err(error) => return Err(error),
                     };
@@ -319,7 +315,7 @@ impl SandboxProvider for DockerProvider {
                     }
                     let network = sidecar_network_of(&inspect);
                     let container_id = inspect.id.clone().unwrap_or_else(|| id.as_str().to_owned());
-                    fence::run(&self.docker, &container_id, Operation::Delete, async {
+                    fence::run(&container_id, Operation::Delete, async {
                         Ok(remove_sandbox(&self.docker, &container_id, network.as_deref()).await?)
                     })
                     .await

@@ -220,14 +220,18 @@ is `Unsupported`. Host rejects service and container workloads.
 - `create` and `start` succeed only once the workload accepts execution and all
   declared service checks pass. Start uses the admitted spec and checks services
   again. A failed create attempts bounded cleanup of everything it provisioned.
-- `stop` blocks new service and one-shot admissions before draining. Success
-  confirms that all workload execution started before it returns (including an
-  exec that started during the drain), services and one-shot containers have
-  ended, preserving the workspace. The fence covers
-  every handle and provider instance accessing that sandbox, not just one
-  client's connection. Providers coordinate a common fence or enforce one
-  mutating owner and return `Busy` for conflicts. Start returns `Busy` while the
-  previous generation is draining. Stop then start cannot leave old execution.
+- `stop` succeeds only once all workload execution started before it returns,
+  services and one-shot containers have ended, preserving the workspace.
+  Execution admitted while it drains is ended by it, or refused or ended by its
+  own admission once that sees the stopped sandbox. The fence covers every
+  handle and provider instance accessing that sandbox, not just one client's
+  connection. With shared access, every instance can stop, start and destroy
+  the sandbox, and lifecycle calls are not serialized: when two race, the
+  backend orders them and each reports only what it confirmed. A provider that
+  enforces one mutating owner returns `Busy` for conflicts, including a start
+  while the previous generation is draining. Stop then start cannot leave old
+  execution. An interrupted lifecycle call leaves nothing that blocks a later
+  one: any instance with access can retry the stop or destroy.
 - A stop acknowledgement is not a fence. Unconfirmed termination is
   `FenceLeaked`; failed contact is `Unavailable` or `Transport` with unknown
   outcome. No timeout or plugin exit may be promoted to successful stop.

@@ -4,10 +4,10 @@
 //! activates one runtime per provider entry from that entry's `config` alone;
 //! nothing is read from the ambient environment. The runtime reports the
 //! daemon's engine ID as its namespace, so refs stay bound to one daemon, and
-//! drives the same container plan, admission claim and stop fence as the
-//! legacy provider: lifecycle changes are coordinated across every provider
-//! instance on the daemon (`access: shared`), and sandboxes outlive the
-//! process (`durability: machine`).
+//! drives the same container plan and stop fence as the legacy provider:
+//! every provider instance on the daemon can operate and clean up any
+//! sandbox (`access: shared`), and sandboxes outlive the process
+//! (`durability: machine`).
 //!
 //! [`Registry`]: sandbox_driver::contract::Registry
 
@@ -49,14 +49,14 @@ use crate::daemon::{POSIX_SH, docker_error, docker_kind};
 use crate::inspect::{caller_labels, is_primary, map_state, map_status, normalized_container_name};
 use crate::provider::DockerProvider;
 use crate::sandbox::DockerSandbox;
-use crate::{MANAGED_LABEL, fence, sidecars};
+use crate::{MANAGED_LABEL, sidecars};
 
 /// Seconds a daemon request may take, as for a local-defaults connection.
 const REQUEST_TIMEOUT_SECS: u64 = 120;
-/// How long a finished command waits for a stop holding the claim to end
-/// its container run before the command's own outcome stands.
-const DRAIN_WAIT: Duration = Duration::from_secs(10);
-const DRAIN_POLL: Duration = Duration::from_millis(100);
+/// How long a command that ended without explanation waits for Docker to
+/// report its container run over before the command's own outcome stands.
+const RUN_END_WAIT: Duration = Duration::from_secs(2);
+const RUN_END_POLL: Duration = Duration::from_millis(100);
 /// The daemon a provider entry reaches when its config names none.
 const DEFAULT_HOST: &str = "unix:///var/run/docker.sock";
 
@@ -385,23 +385,20 @@ impl DockerContractSandbox {
     }
 
     /// Whether the container run a command was admitted into is over, which
-    /// ended every process in it. A stop that holds the claim may still be
-    /// killing that run while Docker reports it live, so wait (bounded) for
-    /// the stop to land before deciding; an unfinished stop is no evidence.
+    /// ended every process in it. A stop from any client ends a command's
+    /// stream as it kills the run, a moment before Docker reports the run
+    /// over, so wait (bounded) for that report before deciding.
     async fn run_ended(&self, admitted: &str) -> Result<bool, ContractError> {
-        let deadline = Instant::now() + DRAIN_WAIT;
+        let deadline = Instant::now() + RUN_END_WAIT;
         loop {
             let inspect = self.inner.container.inspect().await.map_err(to_contract)?;
             if current_run(&inspect) != Some(admitted) {
                 return Ok(true);
             }
-            let draining = fence::draining(&self.inner.container.docker, &inspect)
-                .await
-                .map_err(to_contract)?;
-            if !draining || Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Ok(false);
             }
-            time::sleep(DRAIN_POLL).await;
+            time::sleep(RUN_END_POLL).await;
         }
     }
 
@@ -492,7 +489,7 @@ impl DockerContractSandbox {
         };
         // An output stream that broke because a stop ended the run the
         // command was admitted into: the command ended with it. A definite
-        // refusal (a busy claim, a container Docker would not exec in) means
+        // refusal (a container Docker would not exec in) means
         // the command was never admitted, so it keeps its refusal.
         let error = to_contract(error);
         let uncertain = matches!(error, ContractError::Transport { .. });
