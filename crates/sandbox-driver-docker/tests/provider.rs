@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::{Arc, Mutex};
 use std::{env, fs, process};
 
@@ -255,7 +255,8 @@ async fn services_and_one_shots_share_the_workload() {
 /// A host workspace is the workload's working directory: the workload and
 /// its one-shot containers read what the host put there, the host sees what
 /// they write, it survives stop and start, and destroy leaves the directory
-/// to its owner.
+/// to its owner. What the root workload creates belongs to the directory's
+/// owner after stop and after destroy, so the owner can remove it all.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a live Docker daemon"]
 async fn a_host_workspace_is_shared_with_the_host() {
@@ -295,7 +296,7 @@ async fn a_host_workspace_is_shared_with_the_host() {
     };
     async {
         assert_eq!(
-            run("cat seed.txt && echo from the workload > out.txt").await,
+            run("cat seed.txt && echo from the workload > out.txt && mkdir -p made/by && echo root > made/by/workload.txt").await,
             "from the host\n"
         );
 
@@ -321,17 +322,26 @@ async fn a_host_workspace_is_shared_with_the_host() {
         // The bind outlives a stop: what the host writes meanwhile is
         // there after start, beside everything written before.
         sandbox.stop().await.expect("stop");
+        let owner = |path: &str| {
+            let metadata = fs::symlink_metadata(directory.join(path)).expect(path);
+            (metadata.uid(), metadata.gid())
+        };
+        let directory_owner = owner(".");
+        for path in ["out.txt", "made", "made/by", "made/by/workload.txt", "from-one-shot.txt"] {
+            assert_eq!(owner(path), directory_owner, "{path} after stop");
+        }
         fs::write(directory.join("while-stopped.txt"), "while stopped\n").expect("write");
         sandbox.start().await.expect("start");
         assert_eq!(
-            run("cat from-one-shot.txt while-stopped.txt").await,
+            run("cat from-one-shot.txt while-stopped.txt && mkdir -p made/again && echo root > made/again/after-start.txt").await,
             "from the host\nfrom the workload\nwhile stopped\n"
         );
     }
     .await;
     catalog.destroy(&reference).await.expect("destroy");
     let written = fs::read_to_string(directory.join("from-one-shot.txt"));
-    fs::remove_dir_all(&directory).expect("cleanup");
+    // Destroy hands back what the workload wrote after start.
+    fs::remove_dir_all(&directory).expect("the owner removes everything");
     assert_eq!(
         written.expect("destroy kept the directory"),
         "from the host\nfrom the workload\n"

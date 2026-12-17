@@ -71,6 +71,7 @@ mod pty;
 mod runtime;
 mod sandbox;
 mod sidecars;
+mod workspace;
 
 use sandbox_driver::legacy::{Capabilities, Isolation, OneShotCaps, PtyCaps};
 

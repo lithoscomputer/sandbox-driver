@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroU64};
+use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -159,6 +160,14 @@ pub(crate) fn plan(
     }
     // `validate` guarantees a working directory beside a host workspace.
     if let (Some(host), Some(target)) = (&spec.host_workspace, &spec.working_directory) {
+        // Docker would create a missing source as root's, which its owner
+        // could not then remove; a local daemon shares this filesystem.
+        if !Path::new(host).is_dir() {
+            return Err(Error::InvalidSpec {
+                path:    "host_workspace".to_owned(),
+                message: "no such directory on the docker host".to_owned(),
+            });
+        }
         // Docker separates a bind's paths and mode with `:`.
         for (path, value) in [("host_workspace", host), ("working_directory", target)] {
             if value.contains(':') {
@@ -376,6 +385,7 @@ fn unsupported(capability: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::num::NonZeroU16;
 
     use serde_json::json;
@@ -505,14 +515,16 @@ mod tests {
 
     #[test]
     fn a_local_host_workspace_replaces_the_workspace_volume() {
+        let directory = env::temp_dir();
+        let directory = directory.to_str().expect("utf-8 temp dir");
         let mut spec = image();
-        spec.host_workspace = Some("/srv/checkout".to_owned());
+        spec.host_workspace = Some(directory.to_owned());
         spec.working_directory = Some("/work/".to_owned());
         let plan = plan(&spec, &SecretValues::default(), true).expect("plan");
         let host = plan.config.host_config.as_ref().expect("host config");
         assert_eq!(
             host.binds.as_deref(),
-            Some(&["/srv/checkout:/work/:rw".to_owned()][..])
+            Some(&[format!("{directory}:/work/:rw")][..])
         );
         assert_eq!(host.mounts, None, "no workspace volume beside the bind");
 
@@ -529,10 +541,16 @@ mod tests {
             super::plan(&conflicting, &SecretValues::default(), true).err(),
             Some(Error::InvalidSpec { path, .. }) if path == "provider_config.binds"
         ));
-        spec.host_workspace = Some("/srv/a:b".to_owned());
+        spec.host_workspace = Some("/sandbox-driver-no-such-directory".to_owned());
         assert!(matches!(
             super::plan(&spec, &SecretValues::default(), true).err(),
             Some(Error::InvalidSpec { path, .. }) if path == "host_workspace"
+        ));
+        spec.host_workspace = Some(directory.to_owned());
+        spec.working_directory = Some("/a:b".to_owned());
+        assert!(matches!(
+            super::plan(&spec, &SecretValues::default(), true).err(),
+            Some(Error::InvalidSpec { path, .. }) if path == "working_directory"
         ));
     }
 
