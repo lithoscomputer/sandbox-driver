@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use std::process;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bollard::Docker;
@@ -20,6 +22,7 @@ use sandbox_driver::{
 };
 use sandbox_driver_conformance::{Commands, Conformance};
 use sandbox_driver_docker::DockerFactory;
+use tokio::time;
 
 const IMAGE: &str = "ghcr.io/fabro-sh/dhi-alpine-base:3.23-dev-2026-06-17";
 const SERVICE_IMAGE: &str = "redis:7-alpine";
@@ -440,4 +443,155 @@ async fn destroy_reconciles_services_of_a_vanished_primary() {
         .await
         .expect("destroy reconciles");
     assert_eq!(owned().await, (0, 0), "services and network removed");
+}
+
+/// Containers, of any kind, that carry `label`.
+async fn labeled(docker: &Docker, label: &str) -> Vec<String> {
+    docker
+        .list_containers(Some(ListContainersOptions::<String> {
+            all: true,
+            filters: HashMap::from([("label".to_owned(), vec![label.to_owned()])]),
+            ..Default::default()
+        }))
+        .await
+        .expect("list")
+        .into_iter()
+        .filter_map(|container| container.id)
+        .collect()
+}
+
+/// A worker killed mid-create or mid-stop leaves nothing that blocks
+/// another client: a separate catalog finds the allocation by its label,
+/// stops it, and destroys it, and no lock container is left behind.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live Docker daemon"]
+async fn another_client_cleans_up_after_an_interrupted_create_and_stop() {
+    let docker = daemon();
+    let label = format!("interrupted-{}", process::id());
+    // The service never becomes ready, so creation is still running when
+    // its worker is killed.
+    let mut spec = workload();
+    let mut never_ready = ServiceSpec::new(SERVICE_IMAGE);
+    never_ready.ready = Some(ReadinessCheck {
+        command:     vec!["false".to_owned()],
+        interval_ms: NonZeroU64::new(250).expect("interval"),
+        timeout_ms:  NonZeroU64::new(1_000).expect("timeout"),
+        deadline_ms: NonZeroU64::new(120_000).expect("deadline"),
+        retries:     NonZeroU32::new(1_000).expect("retries"),
+    });
+    spec.services.insert("never".to_owned(), never_ready);
+    let worker = catalog(BTreeMap::from([("slow", spec), ("default", workload())]));
+    let creating = tokio::spawn({
+        let worker = worker.clone();
+        let label = label.clone();
+        async move {
+            worker
+                .builder("slow")
+                .await
+                .expect("builder")
+                .label("interrupted", &label)
+                .create()
+                .await
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while labeled(&docker, &format!("interrupted={label}"))
+        .await
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "the primary never appeared");
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    // Let creation reach its readiness wait, then kill it.
+    time::sleep(Duration::from_secs(2)).await;
+    creating.abort();
+    assert!(creating.await.is_err_and(|error| error.is_cancelled()));
+
+    let stopping = worker
+        .builder("default")
+        .await
+        .expect("builder")
+        .label("interrupted", &label)
+        .create()
+        .await
+        .expect("create");
+    let reference = stopping.reference();
+    let stop = tokio::spawn(async move { stopping.stop().await });
+    time::sleep(Duration::from_millis(300)).await;
+    stop.abort();
+    let _ = stop.await;
+
+    let cleaner = catalog(BTreeMap::from([("default", workload())]));
+    let found = cleaner
+        .find(LabelFilter::eq("interrupted", label.as_str()))
+        .await
+        .expect("find");
+    assert_eq!(found.sandboxes.len(), 2, "{found:?}");
+    let interrupted_stop = cleaner.attach(&reference).await.expect("attach");
+    interrupted_stop
+        .stop()
+        .await
+        .expect("stop after interrupted stop");
+    interrupted_stop.start().await.expect("start after stop");
+    for summary in &found.sandboxes {
+        cleaner
+            .destroy(&summary.reference)
+            .await
+            .expect("destroy after interruption");
+        let id = summary.reference.id.as_str();
+        let owned = format!("sh.sandbox-driver.sandbox={id}");
+        assert!(labeled(&docker, &owned).await.is_empty(), "services left");
+        let claims = format!("sh.sandbox-driver.fence={id}");
+        assert!(labeled(&docker, &claims).await.is_empty(), "lock container");
+    }
+    assert!(
+        labeled(&docker, &format!("interrupted={label}"))
+            .await
+            .is_empty()
+    );
+    worker.shutdown().await.expect("shutdown");
+    cleaner.shutdown().await.expect("shutdown");
+}
+
+/// One-shots admitted just before, during and after a stop end with it,
+/// though no lock keeps them from racing its sweep: each one-shot run
+/// returns within seconds of the stop, not when its command would end.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live Docker daemon"]
+async fn one_shots_admitted_around_a_stop_end_with_it() {
+    let catalog = catalog(BTreeMap::from([("default", workload())]));
+    let sandbox = catalog
+        .builder("default")
+        .await
+        .expect("builder")
+        .create()
+        .await
+        .expect("create");
+    let reference = sandbox.reference();
+    let containers = sandbox.containers().expect("containers capability");
+    let runs = join_all((0..40_u32).map(|index| async move {
+        time::sleep(Duration::from_millis(25) * index).await;
+        let mut one_shot = OneShotSpec::new(OneShotImage::Image(IMAGE.to_owned()));
+        one_shot.entrypoint = Some("sleep".to_owned());
+        one_shot.args = vec!["120".to_owned()];
+        let result = containers.run(one_shot, ExecControls::default()).await;
+        (Instant::now(), result)
+    }));
+    let stop = async {
+        time::sleep(Duration::from_millis(500)).await;
+        sandbox.stop().await.expect("stop");
+        Instant::now()
+    };
+    let (runs, stopped) = tokio::join!(runs, stop);
+    let admitted = runs.iter().filter(|(_, result)| result.is_ok()).count();
+    for (ended, result) in &runs {
+        assert!(
+            ended.saturating_duration_since(stopped) < Duration::from_secs(15),
+            "a one-shot outlived the stop: {result:?}"
+        );
+    }
+    let one_shots = format!("sh.sandbox-driver.one-shot={}", reference.id.as_str());
+    assert!(labeled(&daemon(), &one_shots).await.is_empty());
+    catalog.destroy(&reference).await.expect("destroy");
+    assert!(admitted > 0, "no one-shot was admitted before the stop");
 }

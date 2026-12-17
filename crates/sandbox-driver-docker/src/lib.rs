@@ -46,11 +46,11 @@
 //! on cancellation that run from `/` and fail loudly when the stop
 //! cannot be requested. Docker itself is the
 //! sandbox registry — handles re-attach by container id across process
-//! restarts. Admissions and lifecycle changes coordinate through an unstarted,
-//! daemon-owned claim container. Conflicting lifecycle calls return provider
-//! code `busy`; cancellation or unknown daemon outcomes retain the claim for
-//! explicit reconciliation. See `docs/docker-lifecycle.md` for the claim,
-//! its operation bounds, and reconciliation.
+//! restarts. Lifecycle changes take no lock, so any client can retry a
+//! cleanup another client left unfinished; labels on every dependent
+//! container and network make what remains discoverable. See
+//! `docs/docker-lifecycle.md` for the stop fence, operation bounds, and
+//! cleanup.
 
 mod access;
 mod config;
