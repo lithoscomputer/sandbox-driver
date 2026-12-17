@@ -56,7 +56,7 @@ impl DockerSandbox {
         self.container.inspect().await
     }
 
-    /// Reports a lifecycle action and runs it under the sandbox fence.
+    /// Reports a lifecycle action and runs it within its time bound.
     fn lifecycle<'a>(
         &'a self,
         action: Action,
@@ -64,10 +64,10 @@ impl DockerSandbox {
         work: impl Future<Output = fence::WorkResult<()>> + Send + 'a,
     ) -> impl Future<Output = Result<()>> + 'a {
         // Boxing `work` here keeps it out of every caller's future.
-        let fenced = fence::run(&self.container.docker, self.id.as_str(), operation, work);
+        let bounded = fence::run(self.id.as_str(), operation, work);
         self.events
             .run(EventSubject::sandbox(Some(self.id.clone())), action, |_| {
-                fenced
+                bounded
             })
     }
 }
@@ -200,9 +200,6 @@ impl Sandbox for DockerSandbox {
         // not from `docker stop`. Keep the grace at fabro's 1 second.
         self.lifecycle(Action::Stop, Operation::Stop, async {
             self.forwards.close_all().await;
-            // Whatever a one-shot was doing in the workspace ends
-            // with the sandbox's own processes.
-            one_shot::sweep(&self.container.docker, self.id.as_str()).await?;
             let requested = tolerate_not_modified(
                 self.container
                     .docker
@@ -211,6 +208,14 @@ impl Sandbox for DockerSandbox {
                 "stopping container",
             )
             .map_err(fence::Failure::from);
+            // Whatever a one-shot was doing in the workspace ends with the
+            // sandbox's own processes. Sweeping after the primary stopped
+            // also finds a one-shot admitted while it was still running; one
+            // created after this sweep sees the stopped primary once started
+            // and removes itself.
+            let one_shots = one_shot::sweep(&self.container.docker, self.id.as_str())
+                .await
+                .map_err(fence::Failure::from);
             // Stop the services even when the primary's stop fails or cannot
             // be confirmed: an early return would leave every one of them
             // running.
@@ -226,7 +231,7 @@ impl Sandbox for DockerSandbox {
                 Ok(()) => confirm_stopped(&self.container.docker, self.id.as_str()).await,
                 Err(failure) => Err(failure),
             };
-            fence::combine(primary, services)
+            fence::combine(fence::combine(primary, one_shots), services)
         })
         .await
     }
