@@ -4,9 +4,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
-use std::process;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use std::{env, fs, process};
 
 use async_trait::async_trait;
 use bollard::Docker;
@@ -251,6 +252,102 @@ async fn services_and_one_shots_share_the_workload() {
         .await
         .expect("list");
     assert!(leftovers.is_empty(), "services left: {leftovers:?}");
+}
+
+/// A host workspace is the workload's working directory: the workload and
+/// its one-shot containers read what the host put there, the host sees what
+/// they write, it survives stop and start, and destroy leaves the directory
+/// to its owner. What the root workload creates belongs to the directory's
+/// owner after stop and after destroy, so the owner can remove it all.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a live Docker daemon"]
+async fn a_host_workspace_is_shared_with_the_host() {
+    let directory =
+        env::temp_dir().join(format!("sandbox-driver-host-workspace-{}", process::id()));
+    fs::create_dir_all(&directory).expect("directory");
+    // The image's user need not own the directory.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).expect("permissions");
+    fs::write(directory.join("seed.txt"), "from the host\n").expect("seed");
+    let mut spec = workload();
+    spec.host_workspace = Some(directory.to_string_lossy().into_owned());
+    spec.working_directory = Some("/workspace".to_owned());
+    let catalog = catalog(BTreeMap::from([("host", spec)]));
+    let sandbox = catalog
+        .builder("host")
+        .await
+        .expect("builder")
+        .create()
+        .await
+        .expect("create");
+    let reference = sandbox.reference();
+    let run = |command: &'static str| {
+        let sandbox = &sandbox;
+        async move {
+            let (sink, output) = capture();
+            let outcome = sandbox
+                .exec(ExecSpec::argv(["sh", "-c", command]), ExecControls {
+                    sink: Some(sink),
+                    ..ExecControls::default()
+                })
+                .await
+                .expect("exec");
+            assert_eq!(outcome.exit_code, Some(0), "{command}");
+            let output = output.lock().expect("output").clone();
+            String::from_utf8(output).expect("utf-8")
+        }
+    };
+    async {
+        assert_eq!(
+            run("cat seed.txt && echo from the workload > out.txt && mkdir -p made/by && echo root > made/by/workload.txt").await,
+            "from the host\n"
+        );
+
+        // A one-shot, as a container action runs, works in the same
+        // directory: it reads the workload's file and leaves its own.
+        let mut one_shot = OneShotSpec::new(OneShotImage::Image(IMAGE.to_owned()));
+        one_shot.entrypoint = Some("sh".to_owned());
+        one_shot.args = vec![
+            "-c".to_owned(),
+            "cat seed.txt out.txt > from-one-shot.txt".to_owned(),
+        ];
+        let outcome = sandbox
+            .containers()
+            .expect("containers capability")
+            .run(one_shot, ExecControls::default())
+            .await
+            .expect("one-shot");
+        assert_eq!(
+            (outcome.termination, outcome.exit_code),
+            (Termination::Exited, Some(0))
+        );
+
+        // The bind outlives a stop: what the host writes meanwhile is
+        // there after start, beside everything written before.
+        sandbox.stop().await.expect("stop");
+        let owner = |path: &str| {
+            let metadata = fs::symlink_metadata(directory.join(path)).expect(path);
+            (metadata.uid(), metadata.gid())
+        };
+        let directory_owner = owner(".");
+        for path in ["out.txt", "made", "made/by", "made/by/workload.txt", "from-one-shot.txt"] {
+            assert_eq!(owner(path), directory_owner, "{path} after stop");
+        }
+        fs::write(directory.join("while-stopped.txt"), "while stopped\n").expect("write");
+        sandbox.start().await.expect("start");
+        assert_eq!(
+            run("cat from-one-shot.txt while-stopped.txt && mkdir -p made/again && echo root > made/again/after-start.txt").await,
+            "from the host\nfrom the workload\nwhile stopped\n"
+        );
+    }
+    .await;
+    catalog.destroy(&reference).await.expect("destroy");
+    let written = fs::read_to_string(directory.join("from-one-shot.txt"));
+    // Destroy hands back what the workload wrote after start.
+    fs::remove_dir_all(&directory).expect("the owner removes everything");
+    assert_eq!(
+        written.expect("destroy kept the directory"),
+        "from the host\nfrom the workload\n"
+    );
 }
 
 /// Only the caller's labels come back, though the image carries its own,

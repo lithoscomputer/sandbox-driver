@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroU64};
+use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -104,6 +105,11 @@ pub(crate) fn plan(
     if spec.credential.is_some() {
         return Err(unsupported("credential"));
     }
+    // Only a local daemon sees this host's directories; its descriptor
+    // reports `mounts_host_paths` for exactly that reason.
+    if spec.host_workspace.is_some() && !local {
+        return Err(unsupported("host_workspace"));
+    }
     // Refused by name until Docker honours the portable field; until then
     // `provider_config.platform` is how a caller chooses a platform here.
     if spec
@@ -139,7 +145,7 @@ pub(crate) fn plan(
             message: format!("labels under {RESERVED_LABEL_PREFIX} are reserved"),
         });
     }
-    let options: DockerSpecOptions = serde_json::from_value(serde_json::Value::Object(
+    let mut options: DockerSpecOptions = serde_json::from_value(serde_json::Value::Object(
         spec.provider_config.clone().into_iter().collect(),
     ))
     .map_err(|error| Error::InvalidSpec {
@@ -150,6 +156,42 @@ pub(crate) fn plan(
         return Err(Error::InvalidSpec {
             path:    "provider_config.binds".to_owned(),
             message: "host paths cannot be mounted from a remote docker daemon".to_owned(),
+        });
+    }
+    // `validate` guarantees a working directory beside a host workspace.
+    if let (Some(host), Some(target)) = (&spec.host_workspace, &spec.working_directory) {
+        // Docker would create a missing source as root's, which its owner
+        // could not then remove; a local daemon shares this filesystem.
+        if !Path::new(host).is_dir() {
+            return Err(Error::InvalidSpec {
+                path:    "host_workspace".to_owned(),
+                message: "no such directory on the docker host".to_owned(),
+            });
+        }
+        // Docker separates a bind's paths and mode with `:`.
+        for (path, value) in [("host_workspace", host), ("working_directory", target)] {
+            if value.contains(':') {
+                return Err(Error::InvalidSpec {
+                    path:    path.to_owned(),
+                    message: "docker cannot bind a path containing ':'".to_owned(),
+                });
+            }
+        }
+        if options
+            .binds
+            .iter()
+            .any(|bind| bind.container.trim_end_matches('/') == target.trim_end_matches('/'))
+        {
+            return Err(Error::InvalidSpec {
+                path:    "provider_config.binds".to_owned(),
+                message: "a bind at working_directory conflicts with host_workspace".to_owned(),
+            });
+        }
+        // A bind at the working directory replaces the workspace volume.
+        options.binds.push(BindMount {
+            host:      host.clone(),
+            container: target.clone(),
+            mode:      None,
         });
     }
 
@@ -343,6 +385,7 @@ fn unsupported(capability: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::num::NonZeroU16;
 
     use serde_json::json;
@@ -468,6 +511,47 @@ mod tests {
         assert!(
             matches!(error, Error::InvalidSpec { path, .. } if path == "services.db.credential")
         );
+    }
+
+    #[test]
+    fn a_local_host_workspace_replaces_the_workspace_volume() {
+        let directory = env::temp_dir();
+        let directory = directory.to_str().expect("utf-8 temp dir");
+        let mut spec = image();
+        spec.host_workspace = Some(directory.to_owned());
+        spec.working_directory = Some("/work/".to_owned());
+        let plan = plan(&spec, &SecretValues::default(), true).expect("plan");
+        let host = plan.config.host_config.as_ref().expect("host config");
+        assert_eq!(
+            host.binds.as_deref(),
+            Some(&[format!("{directory}:/work/:rw")][..])
+        );
+        assert_eq!(host.mounts, None, "no workspace volume beside the bind");
+
+        assert_eq!(
+            super::plan(&spec, &SecretValues::default(), false).err(),
+            Some(unsupported("host_workspace"))
+        );
+        let mut conflicting = spec.clone();
+        conflicting.provider_config.insert(
+            "binds".to_owned(),
+            json!([{"host": "/tmp", "container": "/work"}]),
+        );
+        assert!(matches!(
+            super::plan(&conflicting, &SecretValues::default(), true).err(),
+            Some(Error::InvalidSpec { path, .. }) if path == "provider_config.binds"
+        ));
+        spec.host_workspace = Some("/sandbox-driver-no-such-directory".to_owned());
+        assert!(matches!(
+            super::plan(&spec, &SecretValues::default(), true).err(),
+            Some(Error::InvalidSpec { path, .. }) if path == "host_workspace"
+        ));
+        spec.host_workspace = Some(directory.to_owned());
+        spec.working_directory = Some("/a:b".to_owned());
+        assert!(matches!(
+            super::plan(&spec, &SecretValues::default(), true).err(),
+            Some(Error::InvalidSpec { path, .. }) if path == "working_directory"
+        ));
     }
 
     #[test]

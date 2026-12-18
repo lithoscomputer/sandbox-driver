@@ -26,6 +26,7 @@ use crate::fs::DockerFs;
 use crate::inspect::{configured_env, status_from_inspect};
 use crate::one_shot::{self, DockerOneShot};
 use crate::pty::DockerPty;
+use crate::workspace::HostWorkspace;
 use crate::{RUNTIME_DIRECTORY, SIDECAR_NETWORK_LABEL, fence, sidecars};
 
 /// A container-backed sandbox.
@@ -199,6 +200,13 @@ impl Sandbox for DockerSandbox {
         // their SIGTERM-grace-SIGKILL sequence from the exec watcher,
         // not from `docker stop`. Keep the grace at fabro's 1 second.
         self.lifecycle(Action::Stop, Operation::Stop, async {
+            // Stopping a vanished container succeeds below; it has no
+            // workspace left to hand back.
+            let workspace = match self.inspect().await {
+                Ok(inspect) => HostWorkspace::of(&inspect),
+                Err(Error::NotFound { .. }) => None,
+                Err(error) => return Err(error.into()),
+            };
             self.forwards.close_all().await;
             let requested = tolerate_not_modified(
                 self.container
@@ -231,7 +239,16 @@ impl Sandbox for DockerSandbox {
                 Ok(()) => confirm_stopped(&self.container.docker, self.id.as_str()).await,
                 Err(failure) => Err(failure),
             };
-            fence::combine(fence::combine(primary, one_shots), services)
+            // Only once neither the primary nor a one-shot can write to it.
+            let stopped = fence::combine(primary, one_shots);
+            let stopped = match (stopped, workspace) {
+                (Ok(()), Some(workspace)) => workspace
+                    .hand_back(&self.container.docker)
+                    .await
+                    .map_err(fence::Failure::from),
+                (stopped, _) => stopped,
+            };
+            fence::combine(stopped, services)
         })
         .await
     }

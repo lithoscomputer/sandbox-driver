@@ -16,6 +16,7 @@ use sandbox_driver::legacy::{Error, ProviderError, ResourceKind, Result};
 use tokio::io::AsyncWrite;
 
 use crate::daemon::{docker_error, docker_kind, is_not_found};
+use crate::workspace::HostWorkspace;
 use crate::{fence, one_shot, sidecars};
 
 /// A started exec instance with its attached streams.
@@ -190,15 +191,25 @@ pub(crate) async fn confirm_stopped(docker: &Docker, id: &str) -> fence::WorkRes
 /// One-shot containers hold the workspace volume too, so they go first
 /// and the volume goes with its last user; the sidecar network follows,
 /// then the container itself. A failure part-way keeps the container, so
-/// the caller can retry the cleanup by label.
+/// the caller can retry the cleanup by label. A host directory bound as the
+/// workspace is then handed back to its owner.
 pub(crate) async fn remove_sandbox(
     docker: &Docker,
     container_id: &str,
     sidecar_network: Option<&str>,
 ) -> Result<()> {
+    let workspace = match inspect_container(docker, container_id).await {
+        Ok(inspect) => HostWorkspace::of(&inspect),
+        Err(Error::NotFound { .. }) => None,
+        Err(error) => return Err(error),
+    };
     one_shot::sweep(docker, container_id).await?;
     if let Some(network) = sidecar_network {
         sidecars::sweep(docker, network, Some(container_id)).await?;
     }
-    remove_container_forced(docker, container_id, "removing container").await
+    remove_container_forced(docker, container_id, "removing container").await?;
+    match workspace {
+        Some(workspace) => workspace.hand_back(docker).await,
+        None => Ok(()),
+    }
 }

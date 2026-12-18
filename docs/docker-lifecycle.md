@@ -120,6 +120,20 @@ daemon paused out of band unpauses it, so its processes carry on.
   `host_network`, described by the descriptor's `spec_schema`. `binds` is
   refused unless the daemon is local (`unix://`), matching the descriptor's
   `mounts_host_paths`.
+- **`host_workspace`** is bound at `working_directory` in place of the
+  workspace volume, on a local daemon only, and must name an existing
+  directory: Docker would create a missing one as root's. A `binds` entry at
+  the same path is `InvalidSpec`, and so is a path containing `:`.
+- **Workspace ownership.** A root workload's files in a host directory are
+  root's on a native Linux daemon, and the directory's owner could not remove
+  them. Once the container and its one-shots have stopped, `stop` and delete
+  run a short-lived root
+  container from the workload's image that binds only that directory and
+  gives every entry the directory's own owner, as that container sees it. It
+  covers `host_workspace` and a `binds` entry at the working directory alike.
+  Under rootless Docker or Docker Desktop the workload's root already maps to
+  the owner, so nothing changes. A failed hand-back fails the stop or delete
+  with `Unhealthy`; the image needs the POSIX `sh`, `ls`, `find` and `chown`.
 - **Labels** under `sh.sandbox-driver.` are reserved. Docker merges an image's
   own labels into the container's, so the caller's keys are recorded in
   `sh.sandbox-driver.labels` and only those are reported by `status` and
