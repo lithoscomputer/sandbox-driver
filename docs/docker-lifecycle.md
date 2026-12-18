@@ -1,120 +1,95 @@
 # Docker lifecycle coordination
 
-The Docker provider serializes resource creation, one-shot admission, and
-lifecycle mutations through a daemon-scoped claim. Independent
-provider instances that connect to the same daemon use the same claim. This is
-the stop fence behind the `access: shared` that `DockerFactory`'s provider
-reports.
+The Docker provider takes no lock. Any provider instance that connects to the
+daemon can stop, start, and destroy any managed sandbox on it, which is the
+`access: shared` that `DockerFactory`'s provider reports. Lifecycle calls from
+different clients are not serialized: when two race, the daemon orders their
+requests and each call reports only what it confirmed. In exchange, a worker
+killed in the middle of a create, stop, or destroy leaves nothing that blocks
+the next attempt, and any client can retry the cleanup.
 
-The claim is an unstarted container with a unique Docker name. It carries
-`sh.sandbox-driver.fence` and `sh.sandbox-driver.fence-operation` labels and is
-excluded from sandbox inventory. Creation acquires a claim before exposing the
-primary container; its `sh.sandbox-driver.fence` label is the requested sandbox
-name, so deleting that name finds the claim before the primary exists. The
-primary's `sh.sandbox-driver.fence-name` label records
-that claim name for subsequent clients. Older sandboxes without this label use
-the canonical container ID to identify their claim.
+Versions up to v2.2 serialized lifecycle calls through an unstarted claim
+container labeled `sh.sandbox-driver.fence`. A claim whose holder died blocked
+stop and destroy of its sandbox for good. This version neither creates nor
+reads claims; any left by an earlier version are inert and can be removed
+with `docker rm $(docker ps -aq --filter label=sh.sandbox-driver.fence)` once
+no earlier version runs against the daemon. Until then, an earlier version
+still honors such a claim and returns `busy`.
 
-Lifecycle and one-shot admission claims also record the primary's Docker name in
-`sh.sandbox-driver.fence-sandbox-name`. If the primary disappears before claim
-release, retries by name, full ID, or short ID still report `busy`. Discovery
-lists claims and matches their preserved identities; unrelated names remain
-absent. Claims created by older versions without the name label must be
-reconciled using their recorded identifier when the primary is already gone.
+## How a stop stays a fence
 
-Execs take no claim, so any number can start concurrently. The container run
-fences them instead: the daemon refuses an exec in a stopped or paused
-container (HTTP 409, which surfaces as `Busy`), and stopping the primary ends
-every exec in it. An exec that starts while a stop holds the claim is killed by
-that stop, and no exec from before a stop runs after the next start. One-shots
-are separate containers, so they still take the claim: they release admission after their container has started and carry the sandbox ID
-for later discovery. Image preparation precedes one-shot admission. A prepared
-one-shot must still acquire the claim and observe a running sandbox before it
-can start.
+The container run fences execs: the daemon refuses an exec in a stopped or
+paused container (HTTP 409, which surfaces as `Busy`), and stopping the primary
+ends every exec in it, including one that starts while the stop drains. No exec
+from before a stop runs after the next start, and any number of execs can start
+concurrently.
 
-Stop holds the claim while removing one-shots, stopping the primary container,
-and stopping its services. It inspects the primary and services to confirm they
-are no longer running; missing or still-running state returns `fence_leaked`
-and retains the claim. Start, one-shot admission and destroy cannot overtake
-that drain; every exec started before the drain finishes has ended when the
-stop returns. A competing lifecycle claim is refused with `Busy`. Any operation
-waits up to five seconds behind a held one-shot admission claim, since
-admissions release quickly; a held lifecycle claim refuses it at once.
-Describe, inventory, and execs remain available while a claim is held, so a
-held claim never keeps a stop request from reaching a command.
+Stop stops the primary container, then removes the sandbox's one-shot
+containers, then stops its services. It inspects the primary and services to
+confirm they are no longer running; missing or still-running state returns
+`fence_leaked`. A failure at one step does not skip the others, so a failed
+one-shot sweep still leaves the primary and services stopped. Start sweeps
+leftover one-shots before it restarts a stopped primary, and destroy removes
+one-shots, services, the sidecar network, and the primary.
 
-## Failure and reconciliation
+One-shots are separate containers, so the container run cannot end them. Each
+carries `sh.sandbox-driver.one-shot` naming its sandbox, which is how stop,
+start and destroy find it. Admission requires a running sandbox, and checks
+again once the one-shot has started: if the run it was admitted to has ended,
+the admission removes the one-shot and fails. Together with the sweep after the
+primary stops, this ends every one-shot whose admission races a stop: one
+created before the sweep is removed by it, and one created after the sweep
+sees the stopped primary. Image preparation precedes admission.
 
-A completed daemon refusal releases the claim so the application can decide
-whether to retry. A transport failure, deadline, or dropped caller retains it:
-the provider cannot establish that the remote mutation finished. There is no
-lease expiry, automatic takeover, or mutation replay. The caller receives
-`Transport` with outcome `unknown`. A cancelled future cannot return an error,
-so the labels provide the reconciliation record.
+One gap remains. If the admitting client dies between starting a one-shot
+and its second check, a one-shot created after the stop's sweep keeps running
+until the next stop, start of the stopped sandbox, or destroy sweeps it. Closing
+that gap would need the one-shot to share the primary's PID namespace or a lock
+across clients; neither is used.
 
-Inside the provider, these failures are old-API `ProviderError`s whose codes
-(`busy`, `fence_leaked`, `transport`, `incomplete_cleanup`) and structured
-`detail` the paragraphs below name. That error type is in the
-`sandbox_driver::legacy` module, which is being removed. The `Sandboxes` API
-maps it to `Busy`, `FenceLeaked`, `Transport` with an unknown outcome, and
-`IncompleteCleanup` with the `remaining` resources, including a retained claim
-as a `fence_container` resource. Other detail fields reach the caller only as
-diagnostic text.
+## Failures and retries
 
-HTTP 502 and 504 responses also retain ownership. A gateway can return these
-after forwarding a mutation, without establishing the daemon's outcome. This
-applies to claim acquisition as well as operations inside an acquired claim;
-neither is replayed automatically.
+Failures are old-API `ProviderError`s whose codes (`busy`, `fence_leaked`,
+`transport`, `incomplete_cleanup`) and structured `detail` the paragraphs
+below name. That error type is in the `sandbox_driver::legacy` module, which
+is being removed. The `Sandboxes` API maps it to `Busy`, `FenceLeaked`,
+`Transport` with an unknown outcome, and `IncompleteCleanup` with the
+`remaining` resources. Other detail fields reach the caller only as diagnostic
+text.
 
-Internally, operation failures carry a typed claim disposition separately from
-their diagnostic error. Combining primary/service or creation/cleanup outcomes
-retains any requirement for reconciliation before choosing the public error.
-The selected diagnostic cannot turn an unresolved operation into a releasable
-claim.
+A transport failure, a deadline, or an HTTP 502 or 504 leaves the daemon's
+outcome unknown: a gateway can return these after forwarding a mutation. The
+caller receives `transport` with `detail.outcome` `unknown`, unless the error
+already says what remains (`fence_leaked` or `incomplete_cleanup`). The provider
+never replays a mutation whose outcome is unknown. A cancelled future cannot
+return an error; labels on every dependent container and network are the
+record a later cleanup works from.
 
-If claim release fails, `detail.operation_outcome` distinguishes completed work
-from failed work. `operation_error` and `release_error` preserve both reports,
-including provider codes and structured details. `sandbox` records the operation's
-target; a completed creation also records its actual `sandbox_id`, so a release
-failure does not discard the new resource's identity. Success is still withheld
-until release is confirmed.
+Internally, operation failures carry whether their outcome is known separately
+from their diagnostic error. Combining primary, one-shot and service outcomes,
+or creation and cleanup outcomes, keeps an unknown outcome or unconfirmed
+termination ahead of a definite refusal when choosing the public error.
 
-One-shot admission keeps its partial container and cleanup-attempt state until
-the claim outcome is known. An attach/start failure combined with uncertain
-cleanup retains ownership and both diagnostics; admission does not retry a
-cleanup request whose outcome is unknown.
+One-shot admission attempts cleanup of a partial one-shot container once; it
+does not retry a cleanup request whose outcome is unknown, and reports the
+attach or start failure together with the cleanup failure.
 
-The claim must not be removed merely because its creator disconnected or a
-period of time passed. An operator or application recovery procedure must first
-establish that the original request can no longer change the sandbox and that
-any required termination or cleanup is complete. Then it removes the claim named
-as the error's `fence_container` with `docker rm <fence_container>`. Claims are
-unstarted containers, so `docker container prune` and `docker system prune`
-remove held and retained claims without any check; do not prune a daemon that
-has managed sandboxes in use. Different clients, including
-older provider versions and direct Docker commands, must not bypass this
-coordination while managed work is active. The mechanism coordinates cooperating
-provider clients; it is not an authorization boundary against Docker admins.
-
-Each daemon call that acquires, discovers, or releases a claim has a 60-second
-bound. One-shot admission, stop and destroy have a 60-second operation
-bound; create and start have a six-minute bound to allow the service readiness
-budget. Create pulls the primary and service images before it takes
-the claim. Under the claim, the work after the primary exists is bounded to five
-minutes, and a timeout runs the same failed-create cleanup as any other creation
-failure. Services are started together and share one five-minute readiness
-deadline, on create and on start. A failure to confirm claim release is an error
-even if the workload mutation completed.
+One-shot admission, stop and destroy have a 60-second operation bound; create
+and start have a six-minute bound to allow the service readiness budget. Create
+pulls the primary and service images first. The work after the primary exists
+is bounded to five minutes, and a timeout runs the same failed-create cleanup
+as any other creation failure. Services are started together and share one
+five-minute readiness deadline, on create and on start.
 
 A failed create attempts dependent cleanup before removing the primary, with a
 30-second cleanup budget. Unconfirmed cleanup uses `incomplete_cleanup` and
-serializes the `IncompleteCleanup` error in `detail`, including
-resource identifiers whose removal remains unconfirmed, plus the original
-creation failure as an error report under `cause` and the cleanup failure under
-`cleanup_cause`. A transport failure during either creation or cleanup retains
-the claim and includes it in the remaining resources, even if the other failure
-was a completed daemon refusal. Creation failures whose cleanup succeeds
-preserve their original error.
+serializes the `IncompleteCleanup` error in `detail`, including resource
+identifiers whose removal remains unconfirmed, plus the original creation
+failure as an error report under `cause` and the cleanup failure under
+`cleanup_cause`. Creation failures whose cleanup succeeds preserve their
+original error. The primary records the caller's labels and its sidecar
+network before any dependent exists, so an allocation whose worker died
+mid-create is found by those labels and removed by destroy from any client.
 
 ## The provider
 
@@ -151,7 +126,8 @@ daemon paused out of band unpauses it, so its processes carry on.
   the same path is `InvalidSpec`, and so is a path containing `:`.
 - **Workspace ownership.** A root workload's files in a host directory are
   root's on a native Linux daemon, and the directory's owner could not remove
-  them. After the container stops, `stop` and delete run a short-lived root
+  them. Once the container and its one-shots have stopped, `stop` and delete
+  run a short-lived root
   container from the workload's image that binds only that directory and
   gives every entry the directory's own owner, as that container sees it. It
   covers `host_workspace` and a `binds` entry at the working directory alike.
@@ -165,10 +141,10 @@ daemon paused out of band unpauses it, so its processes carry on.
   existed report every label the provider did not write.
 - **Exec** runs argv without a shell; `tty` is unsupported. A command on a
   sandbox that is not running is refused, never reported as an outcome. A
-  command that loses its stream reports `killed` only once its container run
-  is confirmed ended: at once if the run changed, or after waiting up to ten
-  seconds while a stop or destroy holds the claim; otherwise the transport
-  error is returned. `files.list` uses POSIX `sh` and `find`, so it needs no
+  command that loses its stream, or exits with a signal status, reports
+  `killed` only once its container run is confirmed ended, waiting up to two
+  seconds for Docker to report a stop that is ending it; otherwise its own
+  outcome stands. `files.list` uses POSIX `sh` and `find`, so it needs no
   `bash`; a directory that exists but cannot be read fails the listing
   instead of reporting `NotFound`.
 - **Ports** are exposed as unsigned local forwards without a TTL; signed or
@@ -192,28 +168,20 @@ mise run test:docker
 An unreachable daemon fails this task instead of silently skipping live
 coverage. It runs the provider's tests (`--test provider`): the shared
 conformance suite, with a second activated catalog for the cross-instance
-fence; services and one-shots sharing the workload; label round-trip and exec
-on a stopped sandbox; start after an out-of-band pause; refusal before
-admission; and reconciliation of a vanished primary. It runs the same provider
-over protocol 3 as the `test-docker` fixture plugin, the live fence and
-lifecycle failure-injection tests, and the old API's conformance suite
-(`--test conformance`). It also runs the `lithos-sandbox` CLI workflow, with
-the Docker provider linked into the CLI.
+stop fence; services and one-shots sharing the workload; label round-trip and
+exec on a stopped sandbox; start after an out-of-band pause; refusal before
+admission; reconciliation of a vanished primary; cleanup by a second client
+after a create and a stop whose worker was killed; and one-shots admitted
+around a stop ending with it. It runs the same provider over protocol 3 as the
+`test-docker` fixture plugin, the lifecycle failure-injection tests, and the
+old API's conformance suite (`--test conformance`). It also runs the
+`lithos-sandbox` CLI workflow, with the Docker provider linked into the CLI.
 
-To run only the real-daemon fence tests:
-
-```sh
-cargo test --locked -p sandbox-driver-docker --test fence -- --ignored
-```
-
-They exercise independent provider clients, stop versus exec, one-shots and
-services, start during draining, cancelled ownership, and attachment during
-creation. The lifecycle failure-injection tests cover release failure,
-uncertain admission, retained ownership after primary removal, and incomplete
-creation cleanup. These files and `--test conformance` still drive the old
-provider API, and one fence
-case runs two `sandbox-driver-docker` executables over protocol 2; they are
-being ported or removed with it.
+The lifecycle failure-injection tests (`--test lifecycle`) need no daemon. They
+cover dependent cleanup order, unconfirmed termination, combined stop
+outcomes, incomplete creation cleanup, and one-shot admission racing a stop.
+They and `--test conformance` still drive the old provider API and are being
+ported or removed with it.
 
 For a direct manual CLI check after `mise run dev`:
 

@@ -73,10 +73,9 @@ impl ContainerRef {
     /// Creates an exec from `options` and starts it attached to its streams.
     /// `what` names the exec in errors: "stdio exec", say.
     ///
-    /// Execs take no sandbox fence: the container run fences them. The
-    /// daemon refuses an exec in a stopped or paused container, and stopping
-    /// the container ends every exec in it, so a stop that holds the fence
-    /// still ends whatever starts during its drain.
+    /// The container run fences execs. The daemon refuses an exec in a
+    /// stopped or paused container, and stopping the container ends every
+    /// exec in it, so a stop also ends whatever starts while it drains.
     pub(crate) async fn start_attached(
         &self,
         options: CreateExecOptions<String>,
