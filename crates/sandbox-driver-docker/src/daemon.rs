@@ -62,6 +62,15 @@ pub(crate) fn is_conflict(error: &DockerApiError) -> bool {
     })
 }
 
+/// Whether the daemon refused a removal because another removal of the same
+/// container is under way.
+pub(crate) fn is_removal_in_progress(error: &DockerApiError) -> bool {
+    matches!(error, DockerApiError::DockerResponseServerError {
+        status_code: 409,
+        message,
+    } if message.contains("already in progress"))
+}
+
 pub(crate) fn tolerate_not_modified(
     outcome: StdResult<(), DockerApiError>,
     context: &str,

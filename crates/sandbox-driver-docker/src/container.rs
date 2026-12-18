@@ -5,6 +5,7 @@
 use std::io;
 use std::pin::Pin;
 use std::result::Result as StdResult;
+use std::time::Duration;
 
 use bollard::Docker;
 use bollard::container::{InspectContainerOptions, LogOutput, RemoveContainerOptions};
@@ -14,10 +15,15 @@ use bollard::models::{ContainerInspectResponse, ExecInspectResponse};
 use futures_util::Stream;
 use sandbox_driver::legacy::{Error, ProviderError, ResourceKind, Result};
 use tokio::io::AsyncWrite;
+use tokio::time;
 
-use crate::daemon::{docker_error, docker_kind, is_not_found};
+use crate::daemon::{docker_error, docker_kind, is_not_found, is_removal_in_progress};
 use crate::workspace::HostWorkspace;
 use crate::{fence, one_shot, sidecars};
+
+/// How long to wait before asking again about a container another caller
+/// is removing.
+const REMOVAL_POLL: Duration = Duration::from_millis(100);
 
 /// A started exec instance with its attached streams.
 pub(crate) struct AttachedExec {
@@ -146,20 +152,29 @@ pub(crate) async fn inspect_container(
 /// Removes a container, running or not, with its anonymous volumes. A
 /// container already gone is fine; `context` names the removal in any
 /// other failure.
+///
+/// Another caller may be removing the same container, as a one-shot that
+/// saw its sandbox stop removes itself while the stop sweeps it. The daemon
+/// refuses the second removal while the first runs, so this retries until
+/// the daemon reports the container gone: success means it is confirmed
+/// gone, and a failed concurrent removal is finished here instead.
 pub(crate) async fn remove_container_forced(
     docker: &Docker,
     container_id: &str,
     context: &str,
 ) -> Result<()> {
-    let options = RemoveContainerOptions {
-        force: true,
-        v: true,
-        ..Default::default()
-    };
-    match docker.remove_container(container_id, Some(options)).await {
-        Ok(()) => Ok(()),
-        Err(error) if is_not_found(&error) => Ok(()),
-        Err(error) => Err(docker_error(context, error)),
+    loop {
+        let options = RemoveContainerOptions {
+            force: true,
+            v: true,
+            ..Default::default()
+        };
+        match docker.remove_container(container_id, Some(options)).await {
+            Ok(()) => return Ok(()),
+            Err(error) if is_not_found(&error) => return Ok(()),
+            Err(error) if is_removal_in_progress(&error) => time::sleep(REMOVAL_POLL).await,
+            Err(error) => return Err(docker_error(context, error)),
+        }
     }
 }
 
