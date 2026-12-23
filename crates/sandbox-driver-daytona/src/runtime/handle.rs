@@ -750,7 +750,7 @@ mod tests {
     #[test]
     fn provider_metadata_never_reaches_caller_labels() {
         let labels = HashMap::from([
-            ("sh.sandbox-driver.recipe".to_owned(), "nested".to_owned()),
+            ("sh.sandbox-driver.version".to_owned(), "v3".to_owned()),
             ("sh.sandbox-driver.managed".to_owned(), "true".to_owned()),
             ("job".to_owned(), "quotes='\" λ\n".to_owned()),
         ]);

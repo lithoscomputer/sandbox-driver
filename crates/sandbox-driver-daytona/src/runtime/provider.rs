@@ -25,7 +25,7 @@ use super::error::{classify, from_sdk, refused};
 use super::handle::{Workload, contract_state, public_labels};
 use super::spec::{self, DEFAULT_RUNNER_IMAGE};
 use super::{DaytonaFactory, runner};
-use crate::labels::{MANAGED_LABEL, RECIPE_LABEL};
+use crate::labels::MANAGED_LABEL;
 use crate::provider::{CurrentApiKey, Provision};
 use crate::sdk::{find_sandbox, map_state};
 use crate::{
@@ -134,7 +134,7 @@ impl DaytonaRuntime {
         Workload::new(reference, handle, env, self.closed.clone())
     }
 
-    /// The sandbox `id` when it exists and this contract created it.
+    /// The sandbox `id` when it exists and sandbox-driver created it.
     async fn contract_sandbox(
         &self,
         id: &SandboxId,
@@ -172,16 +172,11 @@ impl DaytonaRuntime {
     }
 }
 
-/// Whether this provider manages the sandbox with these labels: it created
-/// it, or the old API did.
+/// Whether sandbox-driver created the sandbox with these labels.
 fn manages(labels: &HashMap<String, String>) -> bool {
-    labels.contains_key(RECIPE_LABEL)
-        // Old API grace period: the old Daytona provider (tag `v2`) marked
-        // its sandboxes with only the managed label. They stay reachable for
-        // 30 days after Fabro and Petri move to this API, so runs started
-        // before the move can finish and be cleaned up. When the period
-        // ends, delete this line and the test `old_api_sandboxes_stay_reachable`.
-        || labels.get(MANAGED_LABEL).is_some_and(|value| value == "true")
+    labels
+        .get(MANAGED_LABEL)
+        .is_some_and(|value| value == "true")
 }
 
 fn handle_id(handle: &DaytonaSandbox) -> SandboxId {
@@ -485,7 +480,7 @@ mod tests {
             "sb-1",
             &serde_json::json!({
                 "sh.sandbox-driver.managed": "true",
-                "sh.sandbox-driver.recipe": "direct",
+                "sh.sandbox-driver.version": "v3",
                 "sh.sandbox-driver.working-directory": "/workspace",
             }),
         ))
@@ -539,7 +534,7 @@ mod tests {
             "sb-ours",
             &serde_json::json!({
                 "sh.sandbox-driver.managed": "true",
-                "sh.sandbox-driver.recipe": "direct",
+                "sh.sandbox-driver.version": "v3",
                 "sh.sandbox-driver.working-directory": "/workspace",
                 "sh.sandbox-driver.docker-target": "virtual_machine",
                 "job": "1842",
@@ -633,11 +628,12 @@ mod tests {
         );
     }
 
-    /// A sandbox the old API created for a run is found by the run's label,
+    /// A sandbox version 2 created for a run is found by the run's label,
     /// attached with its stored directory and environment, and destroyed.
     #[tokio::test]
-    async fn old_api_sandboxes_stay_reachable() {
-        // As the old provider stored a nested-container sandbox: no recipe.
+    async fn version_2_sandboxes_stay_reachable() {
+        // As version 2 stored a nested workload: no version, and the
+        // environment under its own names.
         let old = sandbox(
             "sb-old",
             &serde_json::json!({
@@ -794,7 +790,7 @@ mod tests {
                         "sb-1",
                         &serde_json::json!({
                             "sh.sandbox-driver.managed": "true",
-                            "sh.sandbox-driver.recipe": "nested",
+                            "sh.sandbox-driver.version": "v3",
                             "sh.sandbox-driver.working-directory": "/workspace",
                             "sh.sandbox-driver.docker-target": "container",
                         }),
