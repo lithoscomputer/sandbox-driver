@@ -8,12 +8,19 @@ use sandbox_driver::legacy::{
     BoundedBuffer, DEFAULT_BUFFER_BYTES, DirEntry, Error, FileKind, FileMetadata, Filesystem,
     ResourceKind, Result,
 };
-use tokio::fs as tokio_fs;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::OnceCell;
+use tokio::{fs as tokio_fs, time};
 
 use crate::sdk::{DaytonaClient, daytona_error, is_not_found};
 use crate::{resolve_path, toolbox};
+
+/// Downloads of a file that is still being written fail now and then
+/// although the file exists, either with a non-2xx answer or a body cut
+/// short; Daytona does not say why. A buffered read tries this many
+/// times before the failure reaches its caller.
+const READ_ATTEMPTS: u32 = 5;
+const READ_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// Native filesystem access through the Daytona toolbox file API.
 ///
@@ -48,6 +55,42 @@ impl DaytonaFs {
     }
 }
 
+/// An entry's path below the listed directory `root`, taken from the full
+/// path the toolbox gives each entry. Its `name` is only the last component,
+/// which would name an entry below the first level as a child of `root`.
+/// The toolbox joins those paths with Go's `filepath.Join`, which cleans
+/// them, so `root` is cleaned the same way before it is compared.
+fn path_below<'p>(root: &str, full_path: &'p str) -> Option<&'p str> {
+    full_path
+        .strip_prefix(clean_path(root).trim_end_matches('/'))
+        .and_then(|below| below.strip_prefix('/'))
+        .filter(|below| !below.is_empty())
+}
+
+/// `path` without `.` segments, repeated or trailing slashes, or `..`
+/// segments that a preceding segment cancels, as Go's `filepath.Clean`
+/// gives it.
+fn clean_path(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." if segments.last().is_some_and(|last| *last != "..") => {
+                segments.pop();
+            }
+            // Above the root is the root; above a relative start is kept.
+            ".." if path.starts_with('/') => {}
+            segment => segments.push(segment),
+        }
+    }
+    let joined = segments.join("/");
+    if path.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
 fn parse_mode(mode: &str) -> Option<u32> {
     // The toolbox reports either octal digits or an `-rwxr-xr-x` string.
     if mode.chars().all(|c| c.is_ascii_digit()) {
@@ -76,9 +119,20 @@ impl Filesystem for DaytonaFs {
         err(level = "debug")
     )]
     async fn read(&self, path: &str) -> Result<Vec<u8>> {
-        let mut buffer = BoundedBuffer::new(DEFAULT_BUFFER_BYTES);
-        let outcome = self.read_to(path, &mut buffer).await;
-        buffer.finish(outcome)
+        let mut attempt = 1;
+        loop {
+            let mut buffer = BoundedBuffer::new(DEFAULT_BUFFER_BYTES);
+            let outcome = self.read_to(path, &mut buffer).await;
+            match buffer.finish(outcome) {
+                // Nothing has reached the caller yet, so the whole
+                // download is repeated rather than resumed.
+                Err(Error::Io { .. }) if attempt < READ_ATTEMPTS => {
+                    attempt += 1;
+                    time::sleep(READ_RETRY_DELAY).await;
+                }
+                result => return result,
+            }
+        }
     }
 
     async fn read_to(
@@ -248,13 +302,14 @@ impl Filesystem for DaytonaFs {
     )]
     async fn list_dir(&self, path: &str, depth: usize) -> Result<Vec<DirEntry>> {
         let depth = i32::try_from(depth.max(1)).unwrap_or(i32::MAX);
+        let root = self.resolve(path);
         let files = self
             .service()
             .await?
-            .list_files_with_depth(&self.resolve(path), Some(depth))
+            .list_files_with_depth(&root, Some(depth))
             .await
             .map_err(|error| daytona_error("listing directory", error))?;
-        let mut entries: Vec<DirEntry> = files
+        let mut entries = files
             .into_iter()
             .map(|info| {
                 let kind = if info.is_dir {
@@ -262,13 +317,26 @@ impl Filesystem for DaytonaFs {
                 } else {
                     FileKind::File
                 };
-                let mut entry = DirEntry::new(info.name, kind);
+                let path = info
+                    .path
+                    .as_deref()
+                    .and_then(|path| path_below(&root, path))
+                    .ok_or_else(|| {
+                        Error::io(
+                            "listing directory",
+                            io::Error::other(format!(
+                                "the toolbox listed {:?} with no path below {root}",
+                                info.name
+                            )),
+                        )
+                    })?;
+                let mut entry = DirEntry::new(path, kind);
                 if kind == FileKind::File {
                     entry.size = u64::try_from(info.size).ok();
                 }
-                entry
+                Ok(entry)
             })
-            .collect();
+            .collect::<Result<Vec<DirEntry>>>()?;
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(entries)
     }
@@ -361,6 +429,28 @@ fn parse_rfc3339_epoch(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listed_entry_is_named_by_its_path_below_the_listed_directory() {
+        assert_eq!(
+            path_below("/work/dir", "/work/dir/nested/inner.dat"),
+            Some("nested/inner.dat")
+        );
+        assert_eq!(path_below("/work/dir", "/work/dir/nested"), Some("nested"));
+        // A caller's trailing slash and the filesystem root are still prefixes.
+        assert_eq!(path_below("/work/dir/", "/work/dir/sub/a"), Some("sub/a"));
+        assert_eq!(path_below("/", "/etc/hosts"), Some("etc/hosts"));
+        // The toolbox cleans the paths it returns, so a root written with
+        // `.`, `..` or a doubled slash still matches them.
+        assert_eq!(path_below("/work/.", "/work/a.txt"), Some("a.txt"));
+        assert_eq!(path_below("/work//dir", "/work/dir/a"), Some("a"));
+        assert_eq!(path_below("/work/x/../dir", "/work/dir/a"), Some("a"));
+        assert_eq!(path_below("/..", "/etc/hosts"), Some("etc/hosts"));
+        // A path outside the directory, or a sibling that only shares a
+        // prefix, has no path below it.
+        assert_eq!(path_below("/work/dir", "/elsewhere/a"), None);
+        assert_eq!(path_below("/work/dir", "/work/directory/a"), None);
+    }
 
     #[test]
     fn parses_octal_and_symbolic_modes() {

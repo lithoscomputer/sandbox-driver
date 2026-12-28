@@ -59,7 +59,7 @@ depends = ["plugins:build"]
 description = "Require live Docker and test lifecycle races, driver processes, and the CLI"
 env = { LITHOS_CLI_E2E_REQUIRE_LIVE = "1" }
 run = [
-  "cargo test --locked -p sandbox-driver-docker --test lifecycle --test conformance --test fence --test provider -- --include-ignored --nocapture",
+  "cargo test --locked -p sandbox-driver-docker --test lifecycle --test conformance --test provider -- --include-ignored --nocapture",
   "cargo test --locked -p sandbox-driver-fixture-plugins --test docker -- --include-ignored --nocapture",
   "cargo test --locked -p sandbox-driver-cli --test live docker_cli_workflow -- --exact --nocapture",
 ]

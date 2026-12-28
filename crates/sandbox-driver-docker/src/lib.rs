@@ -32,7 +32,8 @@
 //!
 //! The sandbox owns its workspace: the working directory is a Docker
 //! volume created with the container and removed with it, unless the
-//! caller's `provider_config.binds` mounts a host directory there. Every
+//! spec's `host_workspace` or the caller's `provider_config.binds` mounts a
+//! host directory there. Every
 //! [`sandbox_driver::legacy::OneShot`] container the sandbox runs mounts the
 //! same volume at the same path and joins the sandbox container's network
 //! namespace, so it sees the workspace, the sidecars, and the daemon host
@@ -46,11 +47,11 @@
 //! on cancellation that run from `/` and fail loudly when the stop
 //! cannot be requested. Docker itself is the
 //! sandbox registry — handles re-attach by container id across process
-//! restarts. Admissions and lifecycle changes coordinate through an unstarted,
-//! daemon-owned claim container. Conflicting lifecycle calls return provider
-//! code `busy`; cancellation or unknown daemon outcomes retain the claim for
-//! explicit reconciliation. See `docs/docker-lifecycle.md` for the scope,
-//! operation bounds, and migration limitations.
+//! restarts. Lifecycle changes take no lock, so any client can retry a
+//! cleanup another client left unfinished; labels on every dependent
+//! container and network make what remains discoverable. See
+//! `docs/docker-lifecycle.md` for the stop fence, operation bounds, and
+//! cleanup.
 
 mod access;
 mod config;
@@ -70,6 +71,7 @@ mod pty;
 mod runtime;
 mod sandbox;
 mod sidecars;
+mod workspace;
 
 use sandbox_driver::legacy::{Capabilities, Isolation, OneShotCaps, PtyCaps};
 

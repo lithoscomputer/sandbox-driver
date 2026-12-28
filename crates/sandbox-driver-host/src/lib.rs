@@ -99,6 +99,19 @@ pub(crate) fn host_kind() -> ProviderKind {
 /// A directory-backed provider. Use [`Self::with_registry`] to preserve
 /// sandbox identity across provider or plugin restarts, and
 /// [`Self::observe_registry`] to reach another process's sandboxes.
+///
+/// On Linux and macOS, the provider keeps each command's sentinel process
+/// unreaped until stop, so the process-group id it signals cannot be
+/// recycled. That holds only while the provider alone reaps its children.
+/// Sentinels can outlive the provider or [`HostExec`] that started them, for
+/// example under a stdio process or in the background reaper, so from the
+/// first Host command on, for the rest of the process's life, the embedding
+/// process must neither ignore SIGCHLD nor set `SA_NOCLDWAIT`, and must not
+/// reap children it did not spawn, for example with `waitpid(-1)`. Otherwise
+/// a stop or drop can signal an unrelated process group. Spawning refuses to
+/// run when the disposition is wrong at that moment, but cannot see later
+/// changes. An application that cannot guarantee this should run the
+/// `sandbox-driver-host` plugin executable instead of linking the provider.
 pub struct HostProvider {
     kind:            ProviderKind,
     capabilities:    Capabilities,
