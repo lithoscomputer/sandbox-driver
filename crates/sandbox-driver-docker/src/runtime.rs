@@ -4,10 +4,10 @@
 //! activates one runtime per provider entry from that entry's `config` alone;
 //! nothing is read from the ambient environment. The runtime reports the
 //! daemon's engine ID as its namespace, so refs stay bound to one daemon, and
-//! drives the same container plan, admission claim and stop fence as the
-//! legacy provider: lifecycle changes are coordinated across every provider
-//! instance on the daemon (`access: shared`), and sandboxes outlive the
-//! process (`durability: machine`).
+//! drives the same container plan and stop fence as the legacy provider:
+//! every provider instance on the daemon can operate and clean up any
+//! sandbox (`access: shared`), and sandboxes outlive the process
+//! (`durability: machine`).
 //!
 //! [`Registry`]: sandbox_driver::Registry
 
@@ -49,14 +49,14 @@ use crate::daemon::{POSIX_SH, docker_error, docker_kind};
 use crate::inspect::{caller_labels, is_primary, map_state, map_status, normalized_container_name};
 use crate::provider::DockerProvider;
 use crate::sandbox::DockerSandbox;
-use crate::{MANAGED_LABEL, fence, sidecars};
+use crate::{MANAGED_LABEL, sidecars};
 
 /// Seconds a daemon request may take, as for a local-defaults connection.
 const REQUEST_TIMEOUT_SECS: u64 = 120;
-/// How long a finished command waits for a stop holding the claim to end
-/// its container run before the command's own outcome stands.
-const DRAIN_WAIT: Duration = Duration::from_secs(10);
-const DRAIN_POLL: Duration = Duration::from_millis(100);
+/// How long a command that ended without explanation waits for Docker to
+/// report its container run over before the command's own outcome stands.
+const RUN_END_WAIT: Duration = Duration::from_secs(2);
+const RUN_END_POLL: Duration = Duration::from_millis(100);
 /// The daemon a provider entry reaches when its config names none.
 const DEFAULT_HOST: &str = "unix:///var/run/docker.sock";
 
@@ -219,10 +219,10 @@ impl Provider for DockerRuntime {
             network:      BTreeSet::from([NetworkMode::AllowAll, NetworkMode::Block]),
             ports:        PortSupport::Any,
             capabilities: CapabilitySet {
-                endpoints:        BTreeSet::from([EndpointCapability::ShellCommand]),
-                services:         true,
-                containers:       true,
-                container_fields: BTreeSet::from([
+                endpoints:         BTreeSet::from([EndpointCapability::ShellCommand]),
+                services:          true,
+                containers:        true,
+                container_fields:  BTreeSet::from([
                     ContainerField::Init,
                     ContainerField::Privileged,
                     ContainerField::CapabilitiesAdd,
@@ -231,7 +231,8 @@ impl Provider for DockerRuntime {
                     ContainerField::ExtraHosts,
                     ContainerField::ShmSizeMb,
                 ]),
-                timers:           BTreeSet::new(),
+                image_credentials: false,
+                timers:            BTreeSet::new(),
             },
         })
     }
@@ -378,23 +379,20 @@ impl DockerContractSandbox {
     }
 
     /// Whether the container run a command was admitted into is over, which
-    /// ended every process in it. A stop that holds the claim may still be
-    /// killing that run while Docker reports it live, so wait (bounded) for
-    /// the stop to land before deciding; an unfinished stop is no evidence.
+    /// ended every process in it. A stop from any client ends a command's
+    /// stream as it kills the run, a moment before Docker reports the run
+    /// over, so wait (bounded) for that report before deciding.
     async fn run_ended(&self, admitted: &str) -> Result<bool, ContractError> {
-        let deadline = Instant::now() + DRAIN_WAIT;
+        let deadline = Instant::now() + RUN_END_WAIT;
         loop {
             let inspect = self.inner.container.inspect().await.map_err(to_contract)?;
             if current_run(&inspect) != Some(admitted) {
                 return Ok(true);
             }
-            let draining = fence::draining(&self.inner.container.docker, &inspect)
-                .await
-                .map_err(to_contract)?;
-            if !draining || Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Ok(false);
             }
-            time::sleep(DRAIN_POLL).await;
+            time::sleep(RUN_END_POLL).await;
         }
     }
 
@@ -486,7 +484,7 @@ impl DockerContractSandbox {
         };
         // An output stream that broke because a stop ended the run the
         // command was admitted into: the command ended with it. A definite
-        // refusal (a busy claim, a container Docker would not exec in) means
+        // refusal (a container Docker would not exec in) means
         // the command was never admitted, so it keeps its refusal.
         let error = to_contract(error);
         let uncertain = matches!(error, ContractError::Transport { .. });
@@ -679,7 +677,7 @@ impl Files for DockerContractSandbox {
                 ),
             });
         }
-        parse_listing(&root, &result.stdout)
+        parse_listing(&result.stdout)
     }
 }
 
@@ -701,7 +699,9 @@ done' sh {} +"#;
 const LIST_MISSING: i32 = 3;
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn parse_listing(root: &str, output: &[u8]) -> Result<Vec<FileEntry>, ContractError> {
+/// Each entry's path is the one `find .` printed without its `./`, which is
+/// its path below the listed directory.
+fn parse_listing(output: &[u8]) -> Result<Vec<FileEntry>, ContractError> {
     let malformed = || ContractError::Transport {
         message: "the directory listing was malformed".to_owned(),
         outcome: MutationOutcome::NotStarted,
@@ -725,11 +725,7 @@ fn parse_listing(root: &str, output: &[u8]) -> Result<Vec<FileEntry>, ContractEr
             _ => legacy::FileKind::Other,
         };
         entries.push(FileEntry {
-            path: format!(
-                "{}/{}",
-                root.trim_end_matches('/'),
-                relative.trim_start_matches("./")
-            ),
+            path: relative.strip_prefix("./").unwrap_or(relative).to_owned(),
             kind,
             size: size.parse().map_err(|_| malformed())?,
         });
@@ -849,26 +845,26 @@ mod tests {
     #[test]
     fn listings_keep_names_with_spaces_and_newlines() {
         let output = b"d 0 ./dir\0f 12 ./dir/a file\0f 3 ./line\nbreak\0l 0 ./link\0o 0 ./fifo\0";
-        let entries = parse_listing("/work/", output).expect("listing");
+        let entries = parse_listing(output).expect("listing");
         let found: Vec<(&str, legacy::FileKind, u64)> = entries
             .iter()
             .map(|entry| (entry.path.as_str(), entry.kind, entry.size))
             .collect();
         assert_eq!(found, vec![
-            ("/work/dir", legacy::FileKind::Directory, 0),
-            ("/work/dir/a file", legacy::FileKind::File, 12),
-            ("/work/fifo", legacy::FileKind::Other, 0),
-            ("/work/line\nbreak", legacy::FileKind::File, 3),
-            ("/work/link", legacy::FileKind::Symlink, 0),
+            ("dir", legacy::FileKind::Directory, 0),
+            ("dir/a file", legacy::FileKind::File, 12),
+            ("fifo", legacy::FileKind::Other, 0),
+            ("line\nbreak", legacy::FileKind::File, 3),
+            ("link", legacy::FileKind::Symlink, 0),
         ]);
-        assert!(parse_listing("/work", b"").expect("empty").is_empty());
+        assert!(parse_listing(b"").expect("empty").is_empty());
     }
 
     #[test]
     fn a_malformed_listing_is_refused() {
         for output in [&b"f ./missing-size\0"[..], b"f big ./file\0"] {
             assert!(matches!(
-                parse_listing("/work", output),
+                parse_listing(output),
                 Err(ContractError::Transport { .. })
             ));
         }

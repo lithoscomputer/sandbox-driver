@@ -24,7 +24,9 @@ use sandbox_driver_daytona_config::{
 use sandbox_driver_docker_config::DockerProviderConfig;
 use serde::Deserialize;
 
-use crate::labels::{IMAGE_LABEL, INTERNAL_PREFIX, RECIPE_LABEL};
+use crate::labels::{
+    IMAGE_LABEL, INTERNAL_PREFIX, TARGET_LABEL, VERSION, VERSION_LABEL, target_label,
+};
 
 /// The Docker-capable runner a nested workload lives in, unless the provider
 /// entry names another. It provides Docker, `start-docker` and Python 3.
@@ -39,8 +41,6 @@ const RUNNER_MIN_MEMORY_MB: u64 = 4096;
 /// SSH. A service on the runner's network cannot take them.
 const RESERVED_PORTS: [u16; 3] = [2280, 22220, 22222];
 
-const DIRECT: &str = "direct";
-const NESTED: &str = "nested";
 /// Prefixes each workload variable in a runner's Daytona environment.
 const RUNNER_ENV_PREFIX: &str = "SANDBOX_DRIVER_WORKLOAD_ENV_";
 
@@ -116,10 +116,7 @@ pub(super) fn plan(spec: &SandboxSpec, runner_image: &str) -> Result<Plan, Error
     let is_nested = !spec.services.is_empty() || spec.container.is_some();
     let timers = timers(spec)?;
     let network = network(&spec.network);
-    let mut labels = BTreeMap::from([(
-        RECIPE_LABEL.to_owned(),
-        if is_nested { NESTED } else { DIRECT }.to_owned(),
-    )]);
+    let mut labels = BTreeMap::from([(VERSION_LABEL.to_owned(), VERSION.to_owned())]);
     if let Source::Image(reference) = &spec.source {
         labels.insert(IMAGE_LABEL.to_owned(), reference.clone());
     }
@@ -169,16 +166,20 @@ fn runner_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The workload environment of a sandbox this contract created, read back
-/// from the environment Daytona stores: a nested workload's from its
-/// runner's record, a direct workload's as it is.
+/// The workload environment of a managed sandbox, read back from the
+/// environment Daytona stores: a nested workload's from its runner's record,
+/// a direct workload's as it is.
 pub(super) fn workload_env(
     labels: &HashMap<String, String>,
     env: &HashMap<String, String>,
 ) -> BTreeMap<String, String> {
     let nested = labels
-        .get(RECIPE_LABEL)
-        .is_some_and(|recipe| recipe == NESTED);
+        .get(TARGET_LABEL)
+        .is_some_and(|target| target == target_label(DockerExecutionTarget::Container));
+    // Version 2 stored a nested workload's environment as it is. Once no
+    // sandbox it created is left, delete this line and the test
+    // `version_2_sandboxes_stay_reachable`.
+    let nested = nested && labels.contains_key(VERSION_LABEL);
     env.iter()
         .filter_map(|(key, value)| {
             let key = if nested {
@@ -455,7 +456,7 @@ mod tests {
             SandboxSource::Image { reference } if reference == "buildpack-deps:noble"
         ));
         assert_eq!(plan.legacy.working_directory.as_deref(), Some("/srv/app"));
-        assert_eq!(plan.labels[RECIPE_LABEL], DIRECT);
+        assert_eq!(plan.labels[VERSION_LABEL], "v3");
         assert_eq!(plan.labels[IMAGE_LABEL], "buildpack-deps:noble");
         assert_eq!(plan.legacy.labels["job"], "1842");
     }
@@ -487,7 +488,8 @@ mod tests {
         // `BASH_ENV` the provider adds to every sandbox.
         let mut stored: HashMap<String, String> = runner.clone().into_iter().collect();
         stored.insert(BASH_ENV_VAR.to_owned(), String::new());
-        let labels = plan.labels.clone().into_iter().collect();
+        let mut labels: HashMap<String, String> = plan.labels.clone().into_iter().collect();
+        labels.insert(TARGET_LABEL.to_owned(), "container".to_owned());
         assert_eq!(workload_env(&labels, &stored), spec.env);
         assert_eq!(plan.legacy.resources.cpu_cores, Some(RUNNER_MIN_CPU));
         assert_eq!(plan.legacy.resources.memory_mb, Some(RUNNER_MIN_MEMORY_MB));
@@ -495,7 +497,6 @@ mod tests {
             plan.legacy.working_directory.as_deref(),
             Some(NESTED_WORKSPACE)
         );
-        assert_eq!(plan.labels[RECIPE_LABEL], NESTED);
     }
 
     #[test]
@@ -581,7 +582,7 @@ mod tests {
     fn reserved_labels_env_and_unknown_options_are_refused_not_dropped() {
         let mut spec = image();
         spec.labels
-            .insert("sh.sandbox-driver.recipe".to_owned(), "direct".to_owned());
+            .insert("sh.sandbox-driver.version".to_owned(), "v3".to_owned());
         assert!(
             matches!(plan(&spec, DEFAULT_RUNNER_IMAGE), Err(Error::InvalidSpec { path, .. }) if path == "labels")
         );

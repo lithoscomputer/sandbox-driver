@@ -5,6 +5,7 @@
 use std::io;
 use std::pin::Pin;
 use std::result::Result as StdResult;
+use std::time::Duration;
 
 use bollard::Docker;
 use bollard::container::{InspectContainerOptions, LogOutput, RemoveContainerOptions};
@@ -14,10 +15,15 @@ use bollard::models::{ContainerInspectResponse, ExecInspectResponse};
 use futures_util::Stream;
 use sandbox_driver::legacy::{Error, ProviderError, ResourceKind, Result};
 use tokio::io::AsyncWrite;
+use tokio::time;
 
-use crate::daemon::{docker_error, docker_kind, is_not_found};
-use crate::fence::{self, Operation};
-use crate::{one_shot, sidecars};
+use crate::daemon::{docker_error, docker_kind, is_not_found, is_removal_in_progress};
+use crate::workspace::HostWorkspace;
+use crate::{fence, one_shot, sidecars};
+
+/// How long to wait before asking again about a container another caller
+/// is removing.
+const REMOVAL_POLL: Duration = Duration::from_millis(100);
 
 /// A started exec instance with its attached streams.
 pub(crate) struct AttachedExec {
@@ -70,24 +76,13 @@ impl ContainerRef {
         inspect_container(&self.docker, &self.id).await
     }
 
-    /// Admits new work: creates an exec from `options` under the sandbox
-    /// fence and starts it attached to its streams. `what` names the exec
-    /// in errors: "stdio exec", say.
+    /// Creates an exec from `options` and starts it attached to its streams.
+    /// `what` names the exec in errors: "stdio exec", say.
+    ///
+    /// The container run fences execs. The daemon refuses an exec in a
+    /// stopped or paused container, and stopping the container ends every
+    /// exec in it, so a stop also ends whatever starts while it drains.
     pub(crate) async fn start_attached(
-        &self,
-        options: CreateExecOptions<String>,
-        what: &str,
-    ) -> Result<AttachedExec> {
-        fence::run(&self.docker, &self.id, Operation::Admit, async {
-            Ok(self.start_control(options, what).await?)
-        })
-        .await
-    }
-
-    /// Starts an exec that only signals work already admitted, such as a
-    /// stop request. It bypasses admission: it starts no new work, and a
-    /// held lifecycle claim must not keep a stop from reaching a command.
-    pub(crate) async fn start_control(
         &self,
         options: CreateExecOptions<String>,
         what: &str,
@@ -157,20 +152,29 @@ pub(crate) async fn inspect_container(
 /// Removes a container, running or not, with its anonymous volumes. A
 /// container already gone is fine; `context` names the removal in any
 /// other failure.
+///
+/// Another caller may be removing the same container, as a one-shot that
+/// saw its sandbox stop removes itself while the stop sweeps it. The daemon
+/// refuses the second removal while the first runs, so this retries until
+/// the daemon reports the container gone: success means it is confirmed
+/// gone, and a failed concurrent removal is finished here instead.
 pub(crate) async fn remove_container_forced(
     docker: &Docker,
     container_id: &str,
     context: &str,
 ) -> Result<()> {
-    let options = RemoveContainerOptions {
-        force: true,
-        v: true,
-        ..Default::default()
-    };
-    match docker.remove_container(container_id, Some(options)).await {
-        Ok(()) => Ok(()),
-        Err(error) if is_not_found(&error) => Ok(()),
-        Err(error) => Err(docker_error(context, error)),
+    loop {
+        let options = RemoveContainerOptions {
+            force: true,
+            v: true,
+            ..Default::default()
+        };
+        match docker.remove_container(container_id, Some(options)).await {
+            Ok(()) => return Ok(()),
+            Err(error) if is_not_found(&error) => return Ok(()),
+            Err(error) if is_removal_in_progress(&error) => time::sleep(REMOVAL_POLL).await,
+            Err(error) => return Err(docker_error(context, error)),
+        }
     }
 }
 
@@ -202,15 +206,25 @@ pub(crate) async fn confirm_stopped(docker: &Docker, id: &str) -> fence::WorkRes
 /// One-shot containers hold the workspace volume too, so they go first
 /// and the volume goes with its last user; the sidecar network follows,
 /// then the container itself. A failure part-way keeps the container, so
-/// the caller can retry the cleanup by label.
+/// the caller can retry the cleanup by label. A host directory bound as the
+/// workspace is then handed back to its owner.
 pub(crate) async fn remove_sandbox(
     docker: &Docker,
     container_id: &str,
     sidecar_network: Option<&str>,
 ) -> Result<()> {
+    let workspace = match inspect_container(docker, container_id).await {
+        Ok(inspect) => HostWorkspace::of(&inspect),
+        Err(Error::NotFound { .. }) => None,
+        Err(error) => return Err(error),
+    };
     one_shot::sweep(docker, container_id).await?;
     if let Some(network) = sidecar_network {
         sidecars::sweep(docker, network, Some(container_id)).await?;
     }
-    remove_container_forced(docker, container_id, "removing container").await
+    remove_container_forced(docker, container_id, "removing container").await?;
+    match workspace {
+        Some(workspace) => workspace.hand_back(docker).await,
+        None => Ok(()),
+    }
 }

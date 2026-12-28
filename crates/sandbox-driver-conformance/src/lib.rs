@@ -59,6 +59,7 @@ enum Scenario<'a> {
     Files,
     Exec,
     Bash,
+    DroppedExecStart,
     /// Stops the sandbox through a handle attached from this catalog.
     Fence(&'a Sandboxes),
 }
@@ -107,6 +108,7 @@ impl Conformance {
             ("identity_and_inventory", Scenario::Identity),
             ("binary_files", Scenario::Files),
             ("streamed_exec", Scenario::Exec),
+            ("dropped_exec_start", Scenario::DroppedExecStart),
             ("cross_handle_stop_fence", Scenario::Fence(&self.catalog)),
         ];
         if self.bash {
@@ -133,6 +135,7 @@ impl Conformance {
                     Scenario::Files => Self::files(sandbox).await,
                     Scenario::Exec => self.exec(sandbox).await,
                     Scenario::Bash => Self::bash(sandbox).await,
+                    Scenario::DroppedExecStart => self.dropped_exec_start(sandbox).await,
                     Scenario::Fence(catalog) => self.fence_with(sandbox, catalog).await,
                 }
             };
@@ -227,13 +230,49 @@ impl Conformance {
             read(sandbox, path, range).await? == payload[1..4],
             "file range ignored",
         )?;
-        let entries = sandbox.files().list("conformance/nested", 0).await?;
-        require(
-            entries.iter().any(|entry| {
-                entry.path.ends_with("binary.dat") && entry.size == payload.len() as u64
-            }),
-            "file missing from list",
-        )?;
+        // Depth counts levels below the listed directory, which is never an
+        // entry itself: zero is its children, and each increment adds a level.
+        // An entry is named by its path below that directory, however the
+        // directory was spelled.
+        sandbox
+            .files()
+            .put(
+                "conformance/nested/deep/inner.dat",
+                Box::pin(Cursor::new(b"abc".to_vec())),
+            )
+            .await?;
+        let nested = ("nested", sandbox_driver::FileKind::Directory, None);
+        let binary = (
+            "nested/binary.dat",
+            sandbox_driver::FileKind::File,
+            Some(payload.len() as u64),
+        );
+        let deep = ("nested/deep", sandbox_driver::FileKind::Directory, None);
+        let inner = (
+            "nested/deep/inner.dat",
+            sandbox_driver::FileKind::File,
+            Some(3),
+        );
+        for (directory, depth, expected) in [
+            ("conformance", 0, vec![nested]),
+            ("conformance", 1, vec![nested, binary, deep]),
+            ("conformance", 2, vec![nested, binary, deep, inner]),
+            ("conformance/", 1, vec![nested, binary, deep]),
+            ("conformance/nested", 0, vec![
+                ("binary.dat", binary.1, binary.2),
+                ("deep", deep.1, deep.2),
+            ]),
+        ] {
+            let entries = sandbox.files().list(directory, depth).await?;
+            let listed = listing(&entries);
+            require(
+                listed == expected,
+                &format!(
+                    "list of {directory} at depth {depth} returned {listed:?}, expected \
+                     {expected:?}"
+                ),
+            )?;
+        }
         sandbox.stop().await?;
         sandbox.start().await?;
         require(
@@ -291,25 +330,31 @@ impl Conformance {
             "bash stderr differed",
         )
     }
-    async fn fence_with(&self, sandbox: &dyn Sandbox, catalog: &Sandboxes) -> CheckOutcome {
+    /// Dropping a caller at any point while its exec starts leaves nothing
+    /// that blocks later work: exec, stop and destroy still succeed, through
+    /// a separately activated catalog when there is one.
+    async fn dropped_exec_start(&self, sandbox: &dyn Sandbox) -> CheckOutcome {
+        // Starting an exec takes milliseconds or more, so 2ms steps drop a
+        // caller at every stage of the start.
+        for millis in (0..=100).step_by(2) {
+            let exec = sandbox.exec(self.commands.long_running.clone(), ExecControls::default());
+            let _ = time::timeout(Duration::from_millis(millis), exec).await;
+        }
         let reference = sandbox.reference();
-        let attached = match catalog.attach(&reference).await {
-            Ok(attached) => attached,
-            Err(error @ Error::Busy { .. }) => {
-                // An owner-process provider may refuse a second handle
-                // instead of joining the fence.
-                let access = catalog
-                    .provider(reference.provider.as_str())?
-                    .describe()
-                    .await?
-                    .access;
-                return if access == AccessScope::OwnerProcess {
-                    Ok(())
-                } else {
-                    Err(error.into())
-                };
-            }
-            Err(error) => return Err(error.into()),
+        let catalog = self.peer.as_ref().unwrap_or(&self.catalog);
+        let (catalog, fresh) = match attach_joining(catalog, &reference).await? {
+            Some(fresh) => (catalog, fresh),
+            None => (&self.catalog, self.catalog.attach(&reference).await?),
+        };
+        self.exec(sandbox).await?;
+        self.exec(fresh.as_ref()).await?;
+        fresh.stop().await?;
+        catalog.destroy(&reference).await?;
+        Ok(())
+    }
+    async fn fence_with(&self, sandbox: &dyn Sandbox, catalog: &Sandboxes) -> CheckOutcome {
+        let Some(attached) = attach_joining(catalog, &sandbox.reference()).await? else {
+            return Ok(());
         };
         let (ready, mut receiver) = mpsc::channel(1);
         let sink: OutputSink = Arc::new(move |_, _| {
@@ -347,6 +392,29 @@ impl Conformance {
         )
     }
 }
+/// Attaches through `catalog`, or `None` when an owner-process provider
+/// refuses a second handle instead of joining the fence.
+async fn attach_joining(
+    catalog: &Sandboxes,
+    reference: &SandboxRef,
+) -> Result<Option<Box<dyn Sandbox>>, Verdict> {
+    match catalog.attach(reference).await {
+        Ok(attached) => Ok(Some(attached)),
+        Err(error @ Error::Busy { .. }) => {
+            let access = catalog
+                .provider(reference.provider.as_str())?
+                .describe()
+                .await?
+                .access;
+            if access == AccessScope::OwnerProcess {
+                Ok(None)
+            } else {
+                Err(error.into())
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 async fn read(
     sandbox: &dyn Sandbox,
     path: &str,
@@ -361,6 +429,21 @@ async fn read(
         .await
         .map_err(|error| format!("reading {path} failed: {error}"))?;
     Ok(bytes)
+}
+/// Each entry's path, kind and, for a file, its size, in path order. A size
+/// is only defined for a file.
+fn listing(
+    entries: &[sandbox_driver::FileEntry],
+) -> Vec<(&str, sandbox_driver::FileKind, Option<u64>)> {
+    let mut listed: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let size = (entry.kind == sandbox_driver::FileKind::File).then_some(entry.size);
+            (entry.path.as_str(), entry.kind, size)
+        })
+        .collect();
+    listed.sort_unstable_by_key(|(path, ..)| *path);
+    listed
 }
 fn require(condition: bool, message: &str) -> CheckOutcome {
     if condition { Ok(()) } else { fail(message) }

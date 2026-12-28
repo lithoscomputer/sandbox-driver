@@ -229,9 +229,9 @@ async fn start_all(
     Ok(())
 }
 
-/// Pulls missing sidecar images. `create` calls this before claiming the
-/// sandbox, as it does for the primary image, so a slow pull never spends
-/// the bounded provisioning budget held under the claim.
+/// Pulls missing sidecar images. `create` calls this before its time bound
+/// starts, as it does for the primary image, so a slow pull never spends
+/// the bounded provisioning budget.
 pub(crate) async fn prepare_images(docker: &Docker, services: &[Service]) -> Result<()> {
     for Service { sidecar, .. } in services {
         if !image_present(docker, &sidecar.image).await? {

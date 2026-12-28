@@ -12,9 +12,12 @@ use sandbox_driver::legacy::{
 
 use crate::one_shot::ONE_SHOT_LABEL;
 use crate::sidecars::NETWORK_LABEL;
-use crate::{
-    CALLER_LABELS_LABEL, DEFAULT_WORKING_DIRECTORY, MANAGED_LABEL, SIDECAR_NETWORK_LABEL, fence,
-};
+use crate::{CALLER_LABELS_LABEL, DEFAULT_WORKING_DIRECTORY, MANAGED_LABEL, SIDECAR_NETWORK_LABEL};
+
+/// Where sandboxes created by earlier versions recorded the name of their
+/// lifecycle claim container. The provider wrote it, so it is never the
+/// caller's.
+const FENCE_NAME_LABEL: &str = "sh.sandbox-driver.fence-name";
 
 /// What a sandbox handle needs to know about its container, read from
 /// one inspect. `create` and `attach` build handles from the same facts,
@@ -233,7 +236,7 @@ pub(crate) fn is_internal_label(key: &str) -> bool {
         || key == CALLER_LABELS_LABEL
         || key == ONE_SHOT_LABEL
         || key == SIDECAR_NETWORK_LABEL
-        || key == fence::FENCE_NAME_LABEL
+        || key == FENCE_NAME_LABEL
 }
 
 /// Whether a container's network mode names a managed sidecar network

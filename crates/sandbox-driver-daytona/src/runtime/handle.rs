@@ -631,12 +631,10 @@ impl Files for Workload {
             .list_dir(path, depth)
             .await
             .map_err(|error| classify("listing directory", error))?;
-        let base =
-            crate::resolve_path(LegacySandbox::working_directory(self.handle.as_ref()), path);
         Ok(entries
             .into_iter()
             .map(|entry| FileEntry {
-                path: format!("{}/{}", base.trim_end_matches('/'), entry.path),
+                path: entry.path,
                 kind: entry.kind,
                 size: entry.size.unwrap_or(0),
             })
@@ -750,7 +748,7 @@ mod tests {
     #[test]
     fn provider_metadata_never_reaches_caller_labels() {
         let labels = HashMap::from([
-            ("sh.sandbox-driver.recipe".to_owned(), "nested".to_owned()),
+            ("sh.sandbox-driver.version".to_owned(), "v3".to_owned()),
             ("sh.sandbox-driver.managed".to_owned(), "true".to_owned()),
             ("job".to_owned(), "quotes='\" λ\n".to_owned()),
         ]);
